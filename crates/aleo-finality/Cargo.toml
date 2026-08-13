@@ -1,0 +1,11 @@
+[package]
+name = "aleo-finality"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aleo-native bounded asynchronous finality for incremental Varuna transitions"
+
+[dependencies]
+borsh.workspace = true
+thiserror.workspace = true
+

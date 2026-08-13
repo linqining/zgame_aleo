@@ -1,0 +1,408 @@
+use std::{fs, str::FromStr};
+
+use snarkvm_console::network::MainnetV0;
+use snarkvm_synthesizer_program::Program;
+
+#[test]
+fn state_kernel_parses_and_owns_exact_aleo_finality() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_state_v1.aleo"
+    ))
+    .expect("Aleo-native state kernel");
+    let program = Program::<MainnetV0>::from_str(&source).expect("parse state kernel");
+    assert_eq!(program.id().to_string(), "zgame_poker_state_v1.aleo");
+
+    for required in [
+        "mapping table_head:",
+        "value as table_head_state_v1.public;",
+        "deadline_height as u32;",
+        "last_transition_commitment as field;",
+        "last_circuit_id as field;",
+        "last_manifest_digest as field;",
+        "assert.eq r20.state_root r0.pre_state_root;",
+        "assert.eq r20.lifecycle_root r0.pre_lifecycle_root;",
+        "assert.eq r20.overlay_root r0.pre_overlay_root;",
+        "assert.eq r0.pre_overlay_root r0.post_overlay_root;",
+        "assert.eq r0.pre_overlay_root r1.pre_root;",
+        "assert.eq r0.post_overlay_root r1.post_root;",
+        "lte block.height r20.deadline_height into r22;",
+        "lte block.height r21.deadline_height into r23;",
+        "function commit_timeout_continue_v1:",
+        "assert.eq r4.authority_kind 3u8;",
+        "gt block.height r6.deadline_height into r8;",
+        "function commit_timeout_terminal_v1:",
+        "assert.eq r5.authority_kind 3u8;",
+        "gt block.height r7.deadline_height into r9;",
+        "mapping terminal_settlement:",
+        "mapping terminal_custody:",
+        "assert.eq r6.effect_kind 3u8;",
+        "assert.eq r20.overlay_root r0.pre_overlay_root;",
+        "cast r0.table_id r0.hand_id into r25 as terminal_key_v1;",
+        "hash.psd2 r25 into r26 as field;",
+        "set r1.settlement_commitment into terminal_settlement[r26];",
+        "set r1.custody_commitment into terminal_custody[r26];",
+        "add block.height r0.timeout_blocks into r28;",
+        "add block.height r0.timeout_blocks",
+    ] {
+        assert!(source.contains(required), "missing invariant: {required}");
+    }
+}
+
+#[test]
+fn state_kernel_contains_no_external_chain_or_legacy_identity() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_state_v1.aleo"
+    ))
+    .expect("Aleo-native state kernel");
+    for forbidden in [
+        "zchain",
+        "stwo",
+        "chain_id",
+        "execution_epoch",
+        "execution_height",
+        "execution_block_hash",
+        "checkpoint_root",
+        "checkpoint_authority",
+        "execution_checkpoint",
+        "execution_anchor",
+        "register_checkpoint",
+    ] {
+        assert!(
+            !source.to_ascii_lowercase().contains(forbidden),
+            "state kernel retained forbidden concept: {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn check_continue_verifier_parses_and_forwards_exact_effect() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    let program = Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    assert_eq!(program.id().to_string(), "zgame_poker_betting_v1.aleo");
+    for required in [
+        "input r0 as [field; 22u32].private;",
+        "2196074316450661477560304497240431909957832112277340986806098728335793966066field",
+        "assert.eq r0[3u32] r3.arguments[0u32].manifest_digest;",
+        "assert.eq r0[4u32] r3.arguments[0u32].table_id;",
+        "assert.eq r0[20u32] r3.arguments[0u32].transition_commitment;",
+        "assert.eq r0[18u32] r3.arguments[0u32].post_overlay_root;",
+        "assert.eq r0[19u32] r3.arguments[0u32].timeout_blocks;",
+        "snark.verify r6 22u8 r0 r1",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn call_continue_verifier_parses_and_forwards_exact_effect() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping call_continue_vk:",
+        "async initialize_betting_v1 r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 self.caller into r12;",
+        "set r1 into call_continue_vk[0u8];",
+        "function apply_call_continue_v1:",
+        "input r0 as [field; 23u32].private;",
+        "4494705863644933165869688189556392462051418600133838910337539232496309330399field",
+        "assert.eq r0[3u32] r3.arguments[0u32].manifest_digest;",
+        "assert.eq r0[4u32] r3.arguments[0u32].table_id;",
+        "assert.eq r0[21u32] r3.arguments[0u32].transition_commitment;",
+        "assert.eq r0[19u32] r3.arguments[0u32].post_overlay_root;",
+        "assert.eq r0[20u32] r3.arguments[0u32].timeout_blocks;",
+        "get call_continue_vk[0u8] into r6;",
+        "snark.verify r6 23u8 r0 r1",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing call verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn fold_continue_verifier_parses_and_forwards_exact_effect() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping fold_continue_vk:",
+        "set r4 into fold_continue_vk[0u8];",
+        "function apply_fold_continue_v1:",
+        "input r0 as [field; 22u32].private;",
+        "4494650651149765053137180229811962860306103056605329934752010674760384078303field",
+        "assert.eq r0[20u32] r3.arguments[0u32].transition_commitment;",
+        "assert.eq r0[18u32] r3.arguments[0u32].post_overlay_root;",
+        "assert.eq r0[19u32] r3.arguments[0u32].timeout_blocks;",
+        "get fold_continue_vk[0u8] into r6;",
+        "snark.verify r6 22u8 r0 r1",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing fold verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn bet_continue_verifier_parses_and_forwards_exact_effect() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping bet_continue_vk:",
+        "set r3 into bet_continue_vk[0u8];",
+        "function apply_bet_continue_v1:",
+        "input r0 as [field; 24u32].private;",
+        "5130415359571785581192747215076295596261330805187666254750577422426312492917field",
+        "assert.eq r0[22u32] r3.arguments[0u32].transition_commitment;",
+        "assert.eq r0[20u32] r3.arguments[0u32].post_overlay_root;",
+        "assert.eq r0[21u32] r3.arguments[0u32].timeout_blocks;",
+        "get bet_continue_vk[0u8] into r6;",
+        "snark.verify r6 24u8 r0 r1",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing bet verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn raise_continue_verifier_parses_and_forwards_exact_effect() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping raise_continue_vk:",
+        "set r2 into raise_continue_vk[0u8];",
+        "function apply_raise_continue_v1:",
+        "input r0 as [field; 24u32].private;",
+        "2185583769112311089616017062770486119997526159349639281096823761637440474098field",
+        "assert.eq r0[3u32] r3.arguments[0u32].manifest_digest;",
+        "assert.eq r0[4u32] r3.arguments[0u32].table_id;",
+        "assert.eq r0[22u32] r3.arguments[0u32].transition_commitment;",
+        "assert.eq r0[20u32] r3.arguments[0u32].post_overlay_root;",
+        "assert.eq r0[21u32] r3.arguments[0u32].timeout_blocks;",
+        "get raise_continue_vk[0u8] into r6;",
+        "snark.verify r6 24u8 r0 r1",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing raise verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn round_advance_verifier_parses_and_atomically_forwards_both_relations() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping check_round_advance_vk:",
+        "mapping round_advance_overlay_vk:",
+        "set r5 into check_round_advance_vk[0u8];",
+        "set r6 into round_advance_overlay_vk[0u8];",
+        "function apply_check_round_advance_v1:",
+        "input r0 as [field; 26u32].private;",
+        "input r2 as [field; 20u32].private;",
+        "750978769462983254108876453889213332529001917436738090866509297286523632823field",
+        "5091620825226434344380157886598323865185770551916245948769277240705984973049field",
+        "call zgame_poker_state_v1.aleo/commit_round_advance_v1 r5 r6 into r7;",
+        "assert.eq r0[22u32] r2[19u32];",
+        "assert.eq r0[24u32] r2[18u32];",
+        "snark.verify r8 26u8 r0 r1",
+        "snark.verify r10 20u8 r2 r3",
+        "await r5;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing round verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn uncontested_terminal_verifier_parses_and_forwards_custody_atomically() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping fold_uncontested_terminal_vk:",
+        "set r7 into fold_uncontested_terminal_vk[0u8];",
+        "function apply_fold_terminal_v1:",
+        "input r0 as [field; 29u32].private;",
+        "2060646700077060885679855032604027318225230040624514247203880439380246826273field",
+        "terminal_head_effect_v1;",
+        "terminal_receipt_effect_v1;",
+        "call zgame_poker_state_v1.aleo/commit_terminal_v1 r3 r4 into r5;",
+        "assert.eq r0[24u32] r3.arguments[1u32].custody_commitment;",
+        "assert.eq r0[25u32] r3.arguments[1u32].settlement_commitment;",
+        "assert.eq r0[26u32] r3.arguments[0u32].timeout_blocks;",
+        "snark.verify r6 29u8 r0 r1",
+        "await r3;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing terminal verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn betting_timeout_verifier_parses_and_owns_authenticated_expiry() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping betting_timeout_continue_vk:",
+        "set r8 into betting_timeout_continue_vk[0u8];",
+        "function apply_timeout_continue_v1:",
+        "4615022676156381687543585770692816880206621259211286650125038380327676990038field",
+        "call zgame_poker_state_v1.aleo/commit_timeout_continue_v1 r2 into r3;",
+        "get betting_timeout_continue_vk[0u8] into r4;",
+        "snark.verify r4 22u8 r0 r1",
+        "await r2;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing timeout verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn betting_timeout_terminal_verifier_is_permissionless_and_atomic() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping betting_timeout_terminal_vk:",
+        "set r9 into betting_timeout_terminal_vk[0u8];",
+        "function apply_timeout_terminal_v1:",
+        "3498490032423792931322273838847555480954387760042886507967607738055619686169field",
+        "call zgame_poker_state_v1.aleo/commit_timeout_terminal_v1 r2 r3 into r4;",
+        "assert.eq r0[24u32] r2.arguments[1u32].custody_commitment;",
+        "get betting_timeout_terminal_vk[0u8] into r4;",
+        "snark.verify r4 29u8 r0 r1",
+        "await r2;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing timeout terminal invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn next_hand_verifier_crosses_only_an_authenticated_terminal_boundary() {
+    let state = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_state_v1.aleo"
+    ))
+    .expect("Aleo-native state kernel");
+    let betting = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&state).expect("parse state kernel");
+    Program::<MainnetV0>::from_str(&betting).expect("parse betting verifier");
+
+    for required in [
+        "struct next_hand_effect_v1:",
+        "function commit_next_hand_v1:",
+        "assert.eq r5.effect_kind 4u8;",
+        "assert.eq r5.authority_kind 2u8;",
+        "assert.eq r8.overlay_status 0u8;",
+        "assert.eq r8.overlay_action 0u16;",
+        "assert.eq r8.overlay_opening_root 0field;",
+        "get.or_use terminal_settlement[r12] 0field into r13;",
+        "get.or_use terminal_custody[r12] 0field into r14;",
+        "cast r0.post_state_root r0.post_lifecycle_root r8.rules_commitment r8.fee_config_hash r0.post_hand_id r0.post_seq 1u8 0u16 r0.overlay_opening_root",
+    ] {
+        assert!(
+            state.contains(required),
+            "missing next-hand state invariant: {required}"
+        );
+    }
+    for required in [
+        "mapping next_hand_vk:",
+        "set r10 into next_hand_vk[0u8];",
+        "function apply_next_hand_v1:",
+        "input r0 as [field; 29u32].private;",
+        "2242021237464512735065662186785955072717137285622777804409558460028135928730field",
+        "call zgame_poker_state_v1.aleo/commit_next_hand_v1 r2 into r3;",
+        "assert.eq r0[24u32] r2.arguments[0u32].overlay_opening_root;",
+        "snark.verify r4 29u8 r0 r1",
+        "await r2;",
+    ] {
+        assert!(
+            betting.contains(required),
+            "missing next-hand verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn showdown_terminal_verifier_is_independently_keyed_and_atomic() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping showdown_terminal_vk:",
+        "set r11 into showdown_terminal_vk[0u8];",
+        "function apply_showdown_terminal_v1:",
+        "input r0 as [field; 29u32].private;",
+        "13313932744336215547354108929284637242758480382972043500645935275090799858field",
+        "cast 0u8 r0[14u32] r0[24u32] r0[25u32] into r3 as zgame_poker_state_v1.aleo/terminal_receipt_effect_v1;",
+        "call zgame_poker_state_v1.aleo/commit_terminal_v1 r2 r3 into r4;",
+        "assert.eq r0[14u32] r2.arguments[1u32].winner;",
+        "assert.eq r0[24u32] r2.arguments[1u32].custody_commitment;",
+        "get showdown_terminal_vk[0u8] into r4;",
+        "snark.verify r4 29u8 r0 r1",
+        "await r2;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing showdown verifier invariant: {required}"
+        );
+    }
+}

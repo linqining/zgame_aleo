@@ -1,0 +1,21 @@
+[package]
+name = "aleo-varuna"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aleo-native incremental Varuna relations"
+
+[features]
+default = []
+r1cs-tests = []
+
+[[bin]]
+name = "circuit-ids"
+path = "src/bin/circuit_ids.rs"
+
+[dependencies]
+snarkvm-circuit.workspace = true
+snarkvm-console.workspace = true
+
+[dev-dependencies]
+snarkvm-synthesizer-program = "=4.7.3"

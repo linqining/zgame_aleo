@@ -1,0 +1,13 @@
+[package]
+name = "aleo-coordinator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Durable coordinator for Aleo-native bounded asynchronous Varuna finality"
+
+[dependencies]
+aleo-finality = { path = "../aleo-finality" }
+blake2.workspace = true
+borsh.workspace = true
+thiserror.workspace = true
+

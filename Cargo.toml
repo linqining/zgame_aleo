@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/aleo-finality", "crates/aleo-varuna", "crates/aleo-coordinator"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+borsh = { version = "1.5", features = ["derive"] }
+thiserror = "2"
+snarkvm-circuit = "=4.7.3"
+snarkvm-console = "=4.7.3"
+blake2 = "0.10"
+
