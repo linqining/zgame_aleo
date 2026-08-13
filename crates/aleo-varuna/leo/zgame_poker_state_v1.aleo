@@ -70,6 +70,13 @@ struct round_overlay_effect_v1:
     post_root as field;
     nullifier as field;
 
+struct ready_overlay_effect_v1:
+    pre_action_index as u16;
+    post_action_index as u16;
+    opening_root as field;
+    pre_root as field;
+    post_root as field;
+
 struct terminal_head_effect_v1:
     circuit_id as field;
     manifest_digest as field;
@@ -93,6 +100,14 @@ struct terminal_head_effect_v1:
 struct terminal_receipt_effect_v1:
     winner_seat as u8;
     winner as field;
+    custody_commitment as field;
+    settlement_commitment as field;
+
+struct showdown_receipt_effect_v1:
+    winner_mask as u16;
+    gross_pot as u64;
+    ranks_root as field;
+    payouts_root as field;
     custody_commitment as field;
     settlement_commitment as field;
 
@@ -160,6 +175,10 @@ mapping terminal_settlement:
 mapping terminal_custody:
     key as field.public;
     value as field.public;
+
+mapping showdown_terminal_receipt:
+    key as field.public;
+    value as showdown_receipt_effect_v1.public;
 
 function initialize_state_v1:
     async initialize_state_v1 self.caller into r0;
@@ -426,6 +445,74 @@ finalize commit_round_advance_v1:
     set true into spent_nullifier[r0.nullifier];
     set true into spent_nullifier[r1.nullifier];
 
+function commit_showdown_ready_v1:
+    input r0 as head_effect_v1.private;
+    input r1 as ready_overlay_effect_v1.private;
+    async commit_showdown_ready_v1 r0 r1 self.signer self.caller into r2;
+    output r2 as zgame_poker_state_v1.aleo/commit_showdown_ready_v1.future;
+
+finalize commit_showdown_ready_v1:
+    input r0 as head_effect_v1.public;
+    input r1 as ready_overlay_effect_v1.public;
+    input r2 as address.public;
+    input r3 as address.public;
+    get initialized[0u8] into r4;
+    assert.eq r4 true;
+    get relation_binding_set[r0.circuit_id] into r5;
+    assert.eq r5 true;
+    get relation_binding[r0.circuit_id] into r6;
+    assert.eq r6.verifier_program r3;
+    assert.eq r6.effect_kind 5u8;
+    assert.eq r6.manifest_digest r0.manifest_digest;
+    is.eq r6.authority_kind 1u8 into r7;
+    is.eq r6.authority_kind 2u8 into r8;
+    is.eq r6.authority_kind 3u8 into r9;
+    or r7 r8 into r10;
+    or r10 r9 into r11;
+    assert.eq r11 true;
+    get table_exists[r0.table_id] into r12;
+    assert.eq r12 true;
+    get table_operator[r0.table_id] into r13;
+    cast r2 into r14 as field;
+    cast r13 into r15 as field;
+    ternary r7 r14 r0.authority into r16;
+    assert.eq r16 r0.authority;
+    is.eq r2 r13 into r17;
+    ternary r8 r17 true into r18;
+    assert.eq r18 true;
+    ternary r8 r15 r0.authority into r19;
+    assert.eq r19 r0.authority;
+    ternary r9 0field r0.authority into r20;
+    assert.eq r20 r0.authority;
+    get table_head[r0.table_id] into r21;
+    assert.eq r21.hand_id r0.hand_id;
+    assert.eq r21.last_seq r0.pre_seq;
+    add r0.pre_seq 1u32 into r22;
+    assert.eq r22 r0.post_seq;
+    assert.eq r21.state_root r0.pre_state_root;
+    assert.eq r0.pre_state_root r0.post_state_root;
+    assert.eq r21.lifecycle_root r0.pre_lifecycle_root;
+    assert.eq r21.rules_commitment r0.rules_commitment;
+    assert.eq r21.fee_config_hash r0.fee_config_hash;
+    assert.eq r21.overlay_status 2u8;
+    assert.eq r21.overlay_action r1.pre_action_index;
+    add r1.pre_action_index 1u16 into r23;
+    assert.eq r23 r1.post_action_index;
+    assert.eq r21.overlay_opening_root r1.opening_root;
+    assert.eq r21.overlay_root r0.pre_overlay_root;
+    assert.eq r0.pre_overlay_root r1.pre_root;
+    assert.eq r0.post_overlay_root r1.post_root;
+    assert.neq r0.timeout_blocks 0u32;
+    assert.neq r0.transition_commitment 0field;
+    lte block.height r21.deadline_height into r24;
+    assert.eq r24 true;
+    get.or_use spent_nullifier[r0.nullifier] false into r25;
+    assert.eq r25 false;
+    add block.height r0.timeout_blocks into r26;
+    cast r0.post_state_root r0.post_lifecycle_root r21.rules_commitment r21.fee_config_hash r21.hand_id r0.post_seq 2u8 r1.post_action_index r21.overlay_opening_root r1.post_root r26 r0.transition_commitment r0.circuit_id r0.manifest_digest into r27 as table_head_state_v1;
+    set r27 into table_head[r0.table_id];
+    set true into spent_nullifier[r0.nullifier];
+
 function commit_terminal_v1:
     input r0 as terminal_head_effect_v1.private;
     input r1 as terminal_receipt_effect_v1.private;
@@ -496,6 +583,84 @@ finalize commit_terminal_v1:
     set r29 into table_head[r0.table_id];
     set r1.settlement_commitment into terminal_settlement[r26];
     set r1.custody_commitment into terminal_custody[r26];
+    set true into spent_nullifier[r0.nullifier];
+
+function commit_showdown_terminal_v1:
+    input r0 as terminal_head_effect_v1.private;
+    input r1 as showdown_receipt_effect_v1.private;
+    async commit_showdown_terminal_v1 r0 r1 self.signer self.caller into r2;
+    output r2 as zgame_poker_state_v1.aleo/commit_showdown_terminal_v1.future;
+
+finalize commit_showdown_terminal_v1:
+    input r0 as terminal_head_effect_v1.public;
+    input r1 as showdown_receipt_effect_v1.public;
+    input r2 as address.public;
+    input r3 as address.public;
+    get initialized[0u8] into r4;
+    assert.eq r4 true;
+    get relation_binding_set[r0.circuit_id] into r5;
+    assert.eq r5 true;
+    get relation_binding[r0.circuit_id] into r6;
+    assert.eq r6.verifier_program r3;
+    assert.eq r6.effect_kind 3u8;
+    assert.eq r6.manifest_digest r0.manifest_digest;
+    is.eq r6.authority_kind 1u8 into r7;
+    is.eq r6.authority_kind 2u8 into r8;
+    is.eq r6.authority_kind 3u8 into r9;
+    or r7 r8 into r10;
+    or r10 r9 into r11;
+    assert.eq r11 true;
+    get table_exists[r0.table_id] into r12;
+    assert.eq r12 true;
+    get table_operator[r0.table_id] into r13;
+    cast r2 into r14 as field;
+    cast r13 into r15 as field;
+    ternary r7 r14 r0.authority into r16;
+    assert.eq r16 r0.authority;
+    is.eq r2 r13 into r17;
+    ternary r8 r17 true into r18;
+    assert.eq r18 true;
+    ternary r8 r15 r0.authority into r19;
+    assert.eq r19 r0.authority;
+    ternary r9 0field r0.authority into r20;
+    assert.eq r20 r0.authority;
+    get table_head[r0.table_id] into r21;
+    assert.eq r21.hand_id r0.hand_id;
+    assert.eq r21.last_seq r0.pre_seq;
+    add r0.pre_seq 1u32 into r22;
+    assert.eq r22 r0.post_seq;
+    assert.eq r21.state_root r0.pre_state_root;
+    assert.eq r21.lifecycle_root r0.pre_lifecycle_root;
+    assert.eq r21.rules_commitment r0.rules_commitment;
+    assert.eq r21.fee_config_hash r0.fee_config_hash;
+    assert.eq r21.overlay_root r0.pre_overlay_root;
+    assert.neq r0.post_state_root 0field;
+    assert.neq r0.post_lifecycle_root 0field;
+    assert.neq r0.post_overlay_root 0field;
+    assert.neq r1.winner_mask 0u16;
+    assert.neq r1.gross_pot 0u64;
+    assert.neq r1.ranks_root 0field;
+    assert.neq r1.payouts_root 0field;
+    assert.neq r1.custody_commitment 0field;
+    assert.neq r1.settlement_commitment 0field;
+    assert.neq r0.transition_commitment 0field;
+    assert.neq r0.timeout_blocks 0u32;
+    lte block.height r21.deadline_height into r23;
+    assert.eq r23 true;
+    get.or_use spent_nullifier[r0.nullifier] false into r24;
+    assert.eq r24 false;
+    cast r0.table_id r0.hand_id into r25 as terminal_key_v1;
+    hash.psd2 r25 into r26 as field;
+    get.or_use terminal_settlement[r26] 0field into r27;
+    assert.eq r27 0field;
+    contains showdown_terminal_receipt[r26] into r28;
+    assert.eq r28 false;
+    add block.height r0.timeout_blocks into r29;
+    cast r0.post_state_root r0.post_lifecycle_root r21.rules_commitment r21.fee_config_hash r21.hand_id r0.post_seq 0u8 0u16 0field r0.post_overlay_root r29 r0.transition_commitment r0.circuit_id r0.manifest_digest into r30 as table_head_state_v1;
+    set r30 into table_head[r0.table_id];
+    set r1.settlement_commitment into terminal_settlement[r26];
+    set r1.custody_commitment into terminal_custody[r26];
+    set r1 into showdown_terminal_receipt[r26];
     set true into spent_nullifier[r0.nullifier];
 
 function commit_timeout_terminal_v1:

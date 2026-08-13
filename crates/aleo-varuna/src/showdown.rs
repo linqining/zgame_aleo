@@ -33,14 +33,26 @@ pub const SHOWDOWN_TERMINAL_CIRCUIT_ID_DOMAIN: &str =
     "zgame.aleo.poker.relation.showdown-terminal.single-runout.incremental.confirmed.v1";
 pub const SHOWDOWN_TERMINAL_NULLIFIER_DOMAIN: &str =
     "zgame.aleo.poker.nullifier.showdown-terminal.single-runout.incremental.confirmed.v1";
+pub const SHOWDOWN_TERMINAL_RIT_CIRCUIT_ID_DOMAIN: &str =
+    "zgame.aleo.poker.relation.showdown-terminal.run-it-twice.incremental.confirmed.v1";
+pub const SHOWDOWN_TERMINAL_RIT_NULLIFIER_DOMAIN: &str =
+    "zgame.aleo.poker.nullifier.showdown-terminal.run-it-twice.incremental.confirmed.v1";
 pub const SHOWDOWN_READY_CARDS_DOMAIN: &str =
     "zgame.aleo.poker.showdown-ready.cards.single-runout.v1";
 pub const SHOWDOWN_READY_OVERLAY_DOMAIN: &str =
     "zgame.aleo.poker.showdown-ready.overlay.single-runout.v1";
+pub const SHOWDOWN_READY_RIT_CARDS_DOMAIN: &str =
+    "zgame.aleo.poker.showdown-ready.cards.run-it-twice.v1";
+pub const SHOWDOWN_READY_RIT_OVERLAY_DOMAIN: &str =
+    "zgame.aleo.poker.showdown-ready.overlay.run-it-twice.v1";
 pub const SHOWDOWN_RANKS_DOMAIN: &str = "zgame.aleo.poker.showdown.ranks.single-runout.v1";
+pub const SHOWDOWN_RIT_RANKS_DOMAIN: &str = "zgame.aleo.poker.showdown.ranks.run-it-twice.v1";
 pub const SHOWDOWN_PAYOUTS_DOMAIN: &str = "zgame.aleo.poker.showdown.payouts.v1";
 pub const SHOWDOWN_CUSTODY_DOMAIN: &str = "zgame.aleo.poker.showdown.custody.v1";
+pub const SHOWDOWN_RIT_CUSTODY_DOMAIN: &str = "zgame.aleo.poker.showdown.custody.run-it-twice.v1";
 pub const SHOWDOWN_SETTLEMENT_DOMAIN: &str = "zgame.aleo.poker.showdown.settlement.v1";
+pub const SHOWDOWN_RIT_SETTLEMENT_DOMAIN: &str =
+    "zgame.aleo.poker.showdown.settlement.run-it-twice.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShowdownReadyOpening {
@@ -53,11 +65,30 @@ pub struct ShowdownReadyOpening {
     pub deck_lineage_root: NativeField,
     pub reveal_schedule_root: NativeField,
     pub board: [u8; 5],
+    pub second_board: [u8; 5],
+    pub shared_prefix_len: u8,
     pub hole_cards: [[u8; 2]; MAX_SEATS],
 }
 
 impl ShowdownReadyOpening {
     pub fn validate(&self, seat_capacity: u8) -> Result<(), String> {
+        if self.shared_prefix_len != 0 || self.second_board != [NO_CARD; 5] {
+            return Err("single-runout READY opening contains a second board".into());
+        }
+        self.validate_common(seat_capacity, false)
+    }
+
+    pub fn validate_rit(&self, seat_capacity: u8) -> Result<(), String> {
+        if self.shared_prefix_len >= 5
+            || self.second_board[..usize::from(self.shared_prefix_len)]
+                != self.board[..usize::from(self.shared_prefix_len)]
+        {
+            return Err("RIT READY opening has a non-canonical shared prefix".into());
+        }
+        self.validate_common(seat_capacity, true)
+    }
+
+    fn validate_common(&self, seat_capacity: u8, rit: bool) -> Result<(), String> {
         if self.opening_root == NativeField::from_u64(0)
             || self.economic_state_root == NativeField::from_u64(0)
             || self.table_id == NativeField::from_u64(0)
@@ -71,10 +102,15 @@ impl ShowdownReadyOpening {
         if self.participant_mask & !capacity_mask != 0 || self.participant_mask.count_ones() < 2 {
             return Err("showdown READY participant mask is not canonical".into());
         }
-        if self.board.iter().any(|card| *card >= 52) {
+        if self.board.iter().any(|card| *card >= 52)
+            || (rit && self.second_board.iter().any(|card| *card >= 52))
+        {
             return Err("showdown board contains an invalid card".into());
         }
         let mut cards = self.board.to_vec();
+        if rit {
+            cards.extend_from_slice(&self.second_board[usize::from(self.shared_prefix_len)..]);
+        }
         for (seat, pair) in self.hole_cards.iter().enumerate() {
             let participates = self.participant_mask & (1u16 << seat) != 0;
             if participates {
@@ -121,6 +157,38 @@ impl ShowdownReadyOpening {
         ])
         .map_err(|error| error.to_string())
     }
+
+    pub fn rit_cards_root(&self, seat_capacity: u8) -> Result<NativeField, String> {
+        self.validate_rit(seat_capacity)?;
+        let mut fields = vec![ConsoleField::new_domain_separator(
+            SHOWDOWN_READY_RIT_CARDS_DOMAIN,
+        )];
+        fields.push(NativeField::from_u8(self.shared_prefix_len));
+        fields.extend(self.board.into_iter().map(NativeField::from_u8));
+        fields.extend(self.second_board.into_iter().map(NativeField::from_u8));
+        for pair in self.hole_cards {
+            fields.extend(pair.into_iter().map(NativeField::from_u8));
+        }
+        MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())
+    }
+
+    pub fn rit_digest(&self, seat_capacity: u8) -> Result<NativeField, String> {
+        let cards_root = self.rit_cards_root(seat_capacity)?;
+        MainnetV0::hash_psd8(&[
+            ConsoleField::new_domain_separator(SHOWDOWN_READY_RIT_OVERLAY_DOMAIN),
+            self.opening_root,
+            self.economic_state_root,
+            self.table_id,
+            NativeField::from_u32(self.hand_id),
+            NativeField::from_u16(self.action_index),
+            NativeField::from_u16(self.participant_mask),
+            self.deck_lineage_root,
+            self.reveal_schedule_root,
+            NativeField::from_u8(self.shared_prefix_len),
+            cards_root,
+        ])
+        .map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +202,9 @@ pub struct ShowdownTerminalWitness {
     pub ready: ShowdownReadyOpening,
     pub async_transition: AsyncTransition,
 }
+
+pub type ShowdownTerminalRitWitness = ShowdownTerminalWitness;
+pub type ShowdownTerminalRitPublicInputs = ShowdownTerminalPublicInputs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShowdownTerminalPublicInputs {
@@ -226,6 +297,10 @@ struct DerivedShowdown {
 
 pub fn showdown_terminal_circuit_id() -> NativeField {
     ConsoleField::new_domain_separator(SHOWDOWN_TERMINAL_CIRCUIT_ID_DOMAIN)
+}
+
+pub fn showdown_terminal_rit_circuit_id() -> NativeField {
+    ConsoleField::new_domain_separator(SHOWDOWN_TERMINAL_RIT_CIRCUIT_ID_DOMAIN)
 }
 
 fn card_rank(card: u8) -> u8 {
@@ -457,6 +532,97 @@ fn derive_side_pots(
     Ok((payouts, winner_mask))
 }
 
+fn distribute_layer(
+    payouts: &mut [u64; MAX_SEATS],
+    amount: u64,
+    eligible: &[usize],
+    ranks: &[u64; MAX_SEATS],
+) -> Result<u16, String> {
+    let best = eligible
+        .iter()
+        .map(|seat| ranks[*seat])
+        .max()
+        .ok_or("RIT side pot has no eligible rank")?;
+    let winners = eligible
+        .iter()
+        .copied()
+        .filter(|seat| ranks[*seat] == best)
+        .collect::<Vec<_>>();
+    if winners.is_empty() {
+        return Err("RIT side pot has no winner".into());
+    }
+    let share = amount / winners.len() as u64;
+    let remainder = amount % winners.len() as u64;
+    let mut mask = 0u16;
+    for (ordinal, seat) in winners.into_iter().enumerate() {
+        payouts[seat] = payouts[seat]
+            .checked_add(share + u64::from((ordinal as u64) < remainder))
+            .ok_or("RIT payout overflow")?;
+        mask |= 1u16 << seat;
+    }
+    Ok(mask)
+}
+
+fn derive_side_pots_rit(
+    contributions: [u64; MAX_SEATS],
+    live_mask: u16,
+    primary_ranks: [u64; MAX_SEATS],
+    secondary_ranks: [u64; MAX_SEATS],
+    rake: u64,
+) -> Result<([u64; MAX_SEATS], u16), String> {
+    let mut levels = contributions
+        .into_iter()
+        .filter(|amount| *amount != 0)
+        .collect::<Vec<_>>();
+    levels.sort_unstable();
+    levels.dedup();
+    if levels.is_empty() {
+        return Err("RIT showdown has no contributed pot".into());
+    }
+    let mut payouts = [0u64; MAX_SEATS];
+    let mut winner_mask = 0u16;
+    let mut previous = 0u64;
+    for level in levels {
+        let contributors = contributions
+            .iter()
+            .filter(|amount| **amount >= level)
+            .count() as u64;
+        let gross = level
+            .checked_sub(previous)
+            .and_then(|delta| delta.checked_mul(contributors))
+            .ok_or("RIT side-pot layer overflow")?;
+        let net = if previous == 0 {
+            gross.checked_sub(rake).ok_or("RIT rake exceeds main pot")?
+        } else {
+            gross
+        };
+        let eligible = (0..MAX_SEATS)
+            .filter(|seat| live_mask & (1u16 << seat) != 0 && contributions[*seat] >= level)
+            .collect::<Vec<_>>();
+        if eligible.is_empty() {
+            return Err("RIT showdown contains an uncalled contribution layer".into());
+        }
+        let primary = net / 2 + net % 2;
+        let secondary = net / 2;
+        winner_mask |= distribute_layer(&mut payouts, primary, &eligible, &primary_ranks)?;
+        winner_mask |= distribute_layer(&mut payouts, secondary, &eligible, &secondary_ranks)?;
+        previous = level;
+    }
+    Ok((payouts, winner_mask))
+}
+
+fn rit_ranks_root(
+    primary: &[u64; MAX_SEATS],
+    secondary: &[u64; MAX_SEATS],
+) -> Result<NativeField, String> {
+    let mut fields = vec![ConsoleField::new_domain_separator(
+        SHOWDOWN_RIT_RANKS_DOMAIN,
+    )];
+    fields.extend(primary.iter().copied().map(NativeField::from_u64));
+    fields.extend(secondary.iter().copied().map(NativeField::from_u64));
+    MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())
+}
+
 fn vector_root(domain_name: &str, values: &[u64; MAX_SEATS]) -> Result<NativeField, String> {
     let mut fields = vec![ConsoleField::new_domain_separator(domain_name)];
     fields.extend(values.iter().copied().map(NativeField::from_u64));
@@ -479,19 +645,33 @@ fn closed_overlay(
     .map_err(|error| error.to_string())
 }
 
-fn derive_showdown(witness: &ShowdownTerminalWitness) -> Result<DerivedShowdown, String> {
+fn derive_showdown(
+    witness: &ShowdownTerminalWitness,
+    rit: bool,
+) -> Result<DerivedShowdown, String> {
     let pre = witness.pre_global;
     hash_reveal_global_native(&pre)?;
     witness.pre_lifecycle.validate()?;
     witness.rules.validate()?;
     witness.fee_config.validate()?;
-    witness.ready.validate(pre.seat_capacity)?;
+    if rit {
+        witness.ready.validate_rit(pre.seat_capacity)?;
+    } else {
+        witness.ready.validate(pre.seat_capacity)?;
+    }
+    let canonical_runout = if rit {
+        pre.runout_count == 2
+            && pre.shared_prefix_len == witness.ready.shared_prefix_len
+            && pre.shared_prefix_len < 5
+            && pre.second_board_cards_count == 5
+            && witness.rules.rit_mode == 1
+    } else {
+        pre.runout_count == 1 && pre.shared_prefix_len == 0 && pre.second_board_cards_count == 0
+    };
     if pre.street != 5
         || pre.reveal_phase != 5
         || pre.community_cards_count != 5
-        || pre.runout_count != 1
-        || pre.shared_prefix_len != 0
-        || pre.second_board_cards_count != 0
+        || !canonical_runout
         || pre.current_bet != 0
         || pre.min_raise != 0
         || hash_rules_native(&witness.rules)? != pre.rules_root
@@ -556,8 +736,15 @@ fn derive_showdown(witness: &ShowdownTerminalWitness) -> Result<DerivedShowdown,
             .and_then(|value| value.checked_add(addon_sum))
             != Some(pre.chip_pool)
         || pre.cards_dealt
-            != u8::try_from(pre.dealt_mask.count_ones() * 2 + 5)
-                .map_err(|_| "showdown card count overflow")?
+            != u8::try_from(
+                pre.dealt_mask.count_ones() * 2
+                    + if rit {
+                        10 - u32::from(pre.shared_prefix_len)
+                    } else {
+                        5
+                    },
+            )
+            .map_err(|_| "showdown card count overflow")?
     {
         return Err("showdown pot, chip pool, or card schedule is inconsistent".into());
     }
@@ -566,15 +753,21 @@ fn derive_showdown(witness: &ShowdownTerminalWitness) -> Result<DerivedShowdown,
         compute_full_seat_root_native(&witness.seats, pre.seat_capacity)?,
         hash_bet_vector_native(pre.seat_capacity, &bets)?,
     )?;
+    let ready_overlay = if rit {
+        witness.ready.rit_digest(pre.seat_capacity)?
+    } else {
+        witness.ready.digest(pre.seat_capacity)?
+    };
     if witness.ready.economic_state_root != pre_state
-        || witness.pre_lifecycle.overlay_root != witness.ready.digest(pre.seat_capacity)?
+        || witness.pre_lifecycle.overlay_root != ready_overlay
     {
         return Err("showdown READY overlay is spliced from the economic state".into());
     }
     let mut ranks = [0u64; MAX_SEATS];
-    for (seat, rank) in ranks.iter_mut().enumerate().take(capacity) {
+    let mut secondary_ranks = [0u64; MAX_SEATS];
+    for seat in 0..capacity {
         if pre.live_mask & (1u16 << seat) != 0 {
-            *rank = evaluate_seven_cards([
+            ranks[seat] = evaluate_seven_cards([
                 witness.ready.hole_cards[seat][0],
                 witness.ready.hole_cards[seat][1],
                 witness.ready.board[0],
@@ -583,10 +776,25 @@ fn derive_showdown(witness: &ShowdownTerminalWitness) -> Result<DerivedShowdown,
                 witness.ready.board[3],
                 witness.ready.board[4],
             ])?;
+            if rit {
+                secondary_ranks[seat] = evaluate_seven_cards([
+                    witness.ready.hole_cards[seat][0],
+                    witness.ready.hole_cards[seat][1],
+                    witness.ready.second_board[0],
+                    witness.ready.second_board[1],
+                    witness.ready.second_board[2],
+                    witness.ready.second_board[3],
+                    witness.ready.second_board[4],
+                ])?;
+            }
         }
     }
     let (rake, operator_fee, protocol_fee) = fee_breakdown(contribution_sum, &witness.fee_config)?;
-    let (payouts, winner_mask) = derive_side_pots(contributions, pre.live_mask, ranks, rake)?;
+    let (payouts, winner_mask) = if rit {
+        derive_side_pots_rit(contributions, pre.live_mask, ranks, secondary_ranks, rake)?
+    } else {
+        derive_side_pots(contributions, pre.live_mask, ranks, rake)?
+    };
     let payout_sum = payouts
         .iter()
         .try_fold(0u64, |sum, payout| sum.checked_add(*payout))
@@ -669,11 +877,23 @@ fn derive_showdown(witness: &ShowdownTerminalWitness) -> Result<DerivedShowdown,
         compute_full_seat_root_native(&post_seats, post_global.seat_capacity)?,
         hash_bet_vector_native(post_global.seat_capacity, &[0; MAX_SEATS])?,
     )?;
-    let cards_root = witness.ready.cards_root(pre.seat_capacity)?;
-    let ranks_root = vector_root(SHOWDOWN_RANKS_DOMAIN, &ranks)?;
+    let cards_root = if rit {
+        witness.ready.rit_cards_root(pre.seat_capacity)?
+    } else {
+        witness.ready.cards_root(pre.seat_capacity)?
+    };
+    let ranks_root = if rit {
+        rit_ranks_root(&ranks, &secondary_ranks)?
+    } else {
+        vector_root(SHOWDOWN_RANKS_DOMAIN, &ranks)?
+    };
     let payouts_root = vector_root(SHOWDOWN_PAYOUTS_DOMAIN, &payouts)?;
     let mut custody_fields = vec![
-        ConsoleField::new_domain_separator(SHOWDOWN_CUSTODY_DOMAIN),
+        ConsoleField::new_domain_separator(if rit {
+            SHOWDOWN_RIT_CUSTODY_DOMAIN
+        } else {
+            SHOWDOWN_CUSTODY_DOMAIN
+        }),
         pre.table_id,
         NativeField::from_u32(pre.hand_id),
         NativeField::from_u32(post_global.call_seq),
@@ -694,7 +914,11 @@ fn derive_showdown(witness: &ShowdownTerminalWitness) -> Result<DerivedShowdown,
     }
     let custody = MainnetV0::hash_psd8(&custody_fields).map_err(|error| error.to_string())?;
     let settlement = MainnetV0::hash_psd8(&[
-        ConsoleField::new_domain_separator(SHOWDOWN_SETTLEMENT_DOMAIN),
+        ConsoleField::new_domain_separator(if rit {
+            SHOWDOWN_RIT_SETTLEMENT_DOMAIN
+        } else {
+            SHOWDOWN_SETTLEMENT_DOMAIN
+        }),
         pre.table_id,
         NativeField::from_u32(pre.hand_id),
         NativeField::from_u32(post_global.call_seq),
@@ -718,7 +942,7 @@ fn derive_showdown(witness: &ShowdownTerminalWitness) -> Result<DerivedShowdown,
     };
     let pre_lifecycle = hash_reveal_lifecycle_native(&witness.pre_lifecycle)?;
     let post_lifecycle = hash_terminal_lifecycle_native(&expected_lifecycle)?;
-    let pre_overlay = witness.ready.digest(pre.seat_capacity)?;
+    let pre_overlay = ready_overlay;
     let post_overlay = closed_overlay(pre.table_id, pre.hand_id, post_global.call_seq, settlement)?;
     Ok(DerivedShowdown {
         post_global,
@@ -751,7 +975,7 @@ pub fn derive_showdown_terminal_public_inputs(
     {
         return Err("showdown manifest is not canonical".into());
     }
-    let derived = derive_showdown(witness)?;
+    let derived = derive_showdown(witness, false)?;
     if witness.post_lifecycle != derived.post_lifecycle_value {
         return Err("showdown terminal lifecycle differs from derived settlement".into());
     }
@@ -820,7 +1044,7 @@ pub fn complete_showdown_terminal_witness(
     if manifest_digest == NativeField::from_u64(0) {
         return Err("showdown manifest is zero".into());
     }
-    let derived = derive_showdown(witness)?;
+    let derived = derive_showdown(witness, false)?;
     witness.post_lifecycle = derived.post_lifecycle_value;
     witness.async_transition = AsyncTransition {
         table_id: witness.pre_global.table_id,
@@ -847,6 +1071,112 @@ pub fn validate_showdown_terminal_native(
     let expected = derive_showdown_terminal_public_inputs(witness, public.manifest_digest)?;
     if &expected != public || public.nullifier == NativeField::from_u64(0) {
         return Err("showdown public statement differs from its openings".into());
+    }
+    Ok(())
+}
+
+pub fn derive_showdown_terminal_rit_public_inputs(
+    witness: &ShowdownTerminalRitWitness,
+    manifest_digest: NativeField,
+) -> Result<ShowdownTerminalRitPublicInputs, String> {
+    if manifest_digest == NativeField::from_u64(0)
+        || witness.async_transition.manifest_digest != manifest_digest
+    {
+        return Err("RIT showdown manifest is not canonical".into());
+    }
+    let derived = derive_showdown(witness, true)?;
+    if witness.post_lifecycle != derived.post_lifecycle_value {
+        return Err("RIT showdown terminal lifecycle differs from settlement".into());
+    }
+    let transition = &witness.async_transition;
+    transition.validate()?;
+    if transition.circuit_id != showdown_terminal_rit_circuit_id()
+        || transition.table_id != witness.pre_global.table_id
+        || transition.hand_id != witness.pre_global.hand_id
+        || transition.pre_call_seq != witness.pre_global.call_seq
+        || transition.post_call_seq != derived.post_global.call_seq
+        || transition.pre_state_root != derived.pre_state
+        || transition.post_state_root != derived.post_state
+        || transition.pre_lifecycle_root != derived.pre_lifecycle
+        || transition.post_lifecycle_root != derived.post_lifecycle
+        || transition.pre_overlay_root != derived.pre_overlay
+        || transition.post_overlay_root != derived.post_overlay
+        || transition.timeout_blocks != 1
+    {
+        return Err("RIT showdown transition differs from derived settlement".into());
+    }
+    let mut public = ShowdownTerminalPublicInputs {
+        protocol_version: PROTOCOL_VERSION,
+        circuit_id: showdown_terminal_rit_circuit_id(),
+        manifest_digest,
+        table_id: witness.pre_global.table_id,
+        hand_id: witness.pre_global.hand_id,
+        pre_call_seq: witness.pre_global.call_seq,
+        post_call_seq: derived.post_global.call_seq,
+        pre_state_root: derived.pre_state,
+        post_state_root: derived.post_state,
+        pre_lifecycle_root: derived.pre_lifecycle,
+        post_lifecycle_root: derived.post_lifecycle,
+        rules_root: witness.pre_global.rules_root,
+        fee_config_hash: hash_fee_config_native(&witness.fee_config)?,
+        winner_mask: derived.winner_mask,
+        gross_pot: derived.gross,
+        rake: derived.rake,
+        operator_fee: derived.operator_fee,
+        protocol_fee: derived.protocol_fee,
+        cards_root: derived.cards_root,
+        ranks_root: derived.ranks_root,
+        payouts_root: derived.payouts_root,
+        pre_overlay_root: derived.pre_overlay,
+        post_overlay_root: derived.post_overlay,
+        custody_commitment: derived.custody,
+        settlement_commitment: derived.settlement,
+        timeout_blocks: 1,
+        transition_commitment: transition.digest()?,
+        nullifier: NativeField::from_u64(0),
+    };
+    let mut fields = vec![ConsoleField::new_domain_separator(
+        SHOWDOWN_TERMINAL_RIT_NULLIFIER_DOMAIN,
+    )];
+    fields.extend(public.to_console_fields()[1..27].iter().copied());
+    public.nullifier = MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())?;
+    Ok(public)
+}
+
+pub fn complete_showdown_terminal_rit_witness(
+    witness: &mut ShowdownTerminalRitWitness,
+    manifest_digest: NativeField,
+) -> Result<(), String> {
+    if manifest_digest == NativeField::from_u64(0) {
+        return Err("RIT showdown manifest is zero".into());
+    }
+    let derived = derive_showdown(witness, true)?;
+    witness.post_lifecycle = derived.post_lifecycle_value;
+    witness.async_transition = AsyncTransition {
+        table_id: witness.pre_global.table_id,
+        hand_id: witness.pre_global.hand_id,
+        pre_call_seq: witness.pre_global.call_seq,
+        post_call_seq: derived.post_global.call_seq,
+        pre_state_root: derived.pre_state,
+        post_state_root: derived.post_state,
+        pre_lifecycle_root: derived.pre_lifecycle,
+        post_lifecycle_root: derived.post_lifecycle,
+        pre_overlay_root: derived.pre_overlay,
+        post_overlay_root: derived.post_overlay,
+        timeout_blocks: 1,
+        circuit_id: showdown_terminal_rit_circuit_id(),
+        manifest_digest,
+    };
+    Ok(())
+}
+
+pub fn validate_showdown_terminal_rit_native(
+    public: &ShowdownTerminalRitPublicInputs,
+    witness: &ShowdownTerminalRitWitness,
+) -> Result<(), String> {
+    let expected = derive_showdown_terminal_rit_public_inputs(witness, public.manifest_digest)?;
+    if &expected != public || public.nullifier == NativeField::from_u64(0) {
+        return Err("RIT showdown public statement differs from its openings".into());
     }
     Ok(())
 }
@@ -1147,7 +1477,7 @@ fn vector_root_circuit(domain_name: &str, values: &[U64<E>]) -> CircuitField {
     E::hash_psd8(&fields)
 }
 
-fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) {
+fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness, rit: bool) {
     debug_assert_eq!(public.len(), SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT);
     assert_eq(
         public[PI_PROTOCOL].clone(),
@@ -1155,7 +1485,11 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
     );
     assert_eq(
         public[PI_CIRCUIT].clone(),
-        domain(SHOWDOWN_TERMINAL_CIRCUIT_ID_DOMAIN),
+        domain(if rit {
+            SHOWDOWN_TERMINAL_RIT_CIRCUIT_ID_DOMAIN
+        } else {
+            SHOWDOWN_TERMINAL_CIRCUIT_ID_DOMAIN
+        }),
     );
     for index in [
         PI_MANIFEST,
@@ -1190,18 +1524,28 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
     }
     assert_eq(pre.street.to_field(), constant(5));
     assert_eq(pre.community_cards_count.to_field(), constant(5));
-    assert_eq(pre.runout_count.to_field(), constant(1));
-    assert_eq(pre.shared_prefix_len.to_field(), CircuitField::zero());
+    assert_eq(
+        pre.runout_count.to_field(),
+        constant(if rit { 2 } else { 1 }),
+    );
     assert_eq(
         pre.second_board_cards_count.to_field(),
-        CircuitField::zero(),
+        constant(if rit { 5 } else { 0 }),
     );
+    if rit {
+        assert_true(&pre.shared_prefix_len.is_less_than(&u8_constant(5)));
+    } else {
+        assert_eq(pre.shared_prefix_len.to_field(), CircuitField::zero());
+    }
 
     let rules = inject_rules(&witness.rules);
     constrain_rules(&rules);
     assert_eq(hash_rules(&rules), public[PI_RULES].clone());
     assert_eq(rules.table_id.clone(), pre.table_id.clone());
     assert_eq(rules.max_players.to_field(), pre.seat_capacity.to_field());
+    if rit {
+        assert_eq(rules.rit_mode.to_field(), constant(1));
+    }
     let fee = inject_fee_config(&witness.fee_config);
     constrain_fee_config(&fee);
     assert_eq(hash_fee_config(&fee), public[PI_FEE].clone());
@@ -1210,6 +1554,14 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
         .ready
         .board
         .map(|card| U8::new(Mode::Private, ConsoleU8::new(card)));
+    let second_board = witness
+        .ready
+        .second_board
+        .map(|card| U8::new(Mode::Private, ConsoleU8::new(card)));
+    let ready_shared = U8::<E>::new(
+        Mode::Private,
+        ConsoleU8::new(witness.ready.shared_prefix_len),
+    );
     let hole = witness
         .ready
         .hole_cards
@@ -1231,11 +1583,30 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
     for card in &board {
         assert_true(&card.is_less_than(&u8_constant(52)));
     }
+    if rit {
+        assert_eq(ready_shared.to_field(), pre.shared_prefix_len.to_field());
+        for (index, card) in second_board.iter().enumerate() {
+            assert_true(&card.is_less_than(&u8_constant(52)));
+            let shared = u8_constant(index as u8).is_less_than(&ready_shared);
+            assert_equal_when(&shared, card.to_field(), board[index].to_field());
+        }
+    } else {
+        assert_eq(ready_shared.to_field(), CircuitField::zero());
+        for card in &second_board {
+            assert_eq(card.to_field(), constant(u64::from(NO_CARD)));
+        }
+    }
     let mut all_cards = board
         .iter()
         .cloned()
         .map(|card| (Boolean::constant(true), card))
         .collect::<Vec<_>>();
+    if rit {
+        for (index, card) in second_board.iter().enumerate() {
+            let unique_suffix = ready_shared.is_less_than_or_equal(&u8_constant(index as u8));
+            all_cards.push((unique_suffix, card.clone()));
+        }
+    }
     for seat in 0..MAX_SEATS {
         let participates = participant_bits[seat].clone();
         for card in &hole[seat] {
@@ -1257,8 +1628,18 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
             );
         }
     }
-    let mut card_fields = vec![domain(SHOWDOWN_READY_CARDS_DOMAIN)];
+    let mut card_fields = vec![domain(if rit {
+        SHOWDOWN_READY_RIT_CARDS_DOMAIN
+    } else {
+        SHOWDOWN_READY_CARDS_DOMAIN
+    })];
+    if rit {
+        card_fields.push(ready_shared.to_field());
+    }
     card_fields.extend(board.iter().map(U8::to_field));
+    if rit {
+        card_fields.extend(second_board.iter().map(U8::to_field));
+    }
     for pair in &hole {
         card_fields.extend(pair.iter().map(U8::to_field));
     }
@@ -1274,6 +1655,7 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
     let mut addons = U64::<E>::zero();
     let mut contributions = Vec::with_capacity(MAX_SEATS);
     let mut ranks = Vec::with_capacity(MAX_SEATS);
+    let mut secondary_ranks = Vec::with_capacity(MAX_SEATS);
     for index in 0..MAX_SEATS {
         let seat = &seats[index];
         assert_eq(
@@ -1323,6 +1705,20 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
             &seven_card_rank(&seven),
             &U64::zero(),
         ));
+        let second_seven = [
+            hole[index][0].clone(),
+            hole[index][1].clone(),
+            second_board[0].clone(),
+            second_board[1].clone(),
+            second_board[2].clone(),
+            second_board[3].clone(),
+            second_board[4].clone(),
+        ];
+        secondary_ranks.push(if rit {
+            U64::ternary(&live[index], &seven_card_rank(&second_seven), &U64::zero())
+        } else {
+            U64::zero()
+        });
     }
     assert_eq(gross.to_field(), public[PI_GROSS].clone());
     assert_eq(pre.pot.to_field(), gross.to_field());
@@ -1345,15 +1741,22 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
         });
     assert_eq(
         pre.cards_dealt.to_field(),
-        dealt_count
-            .mul_checked(&u8_constant(2))
-            .add_checked(&u8_constant(5))
-            .to_field(),
+        dealt_count.mul_checked(&u8_constant(2)).to_field() + constant(if rit { 10 } else { 5 })
+            - if rit {
+                ready_shared.to_field()
+            } else {
+                CircuitField::zero()
+            },
     );
-    assert_eq(
-        vector_root_circuit(SHOWDOWN_RANKS_DOMAIN, &ranks),
-        public[PI_RANKS].clone(),
-    );
+    let ranks_root = if rit {
+        let mut fields = vec![domain(SHOWDOWN_RIT_RANKS_DOMAIN)];
+        fields.extend(ranks.iter().map(U64::to_field));
+        fields.extend(secondary_ranks.iter().map(U64::to_field));
+        E::hash_psd8(&fields)
+    } else {
+        vector_root_circuit(SHOWDOWN_RANKS_DOMAIN, &ranks)
+    };
+    assert_eq(ranks_root, public[PI_RANKS].clone());
 
     let gross_u128 = U128::<E>::from_bits_le(&gross.to_bits_le());
     let uncapped = (&gross_u128 * &U128::<E>::from_bits_le(&fee.rake_bps.to_bits_le()))
@@ -1416,41 +1819,57 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
                 });
         let charge_rake = &active_level & &has_lower_positive.not();
         let layer_net = layer_gross.sub_checked(&U64::ternary(&charge_rake, &rake, &U64::zero()));
-        let mut best = U64::<E>::zero();
         let mut eligible = Vec::with_capacity(MAX_SEATS);
         for seat in 0..MAX_SEATS {
             let is_eligible = &live[seat] & &contributions[seat].is_greater_than_or_equal(level);
-            best = U64::ternary(
-                &(&is_eligible & &best.is_less_than(&ranks[seat])),
-                &ranks[seat],
-                &best,
-            );
             eligible.push(is_eligible);
         }
-        let winners = eligible
-            .iter()
-            .enumerate()
-            .map(|(seat, eligible)| eligible & &ranks[seat].is_equal(&best))
-            .collect::<Vec<_>>();
-        let winner_count = winners.iter().fold(U64::<E>::zero(), |sum, winner| {
-            sum.add_checked(&U64::ternary(winner, &U64::one(), &U64::zero()))
-        });
-        assert_true(&(&active_level.clone().not() | &winner_count.is_not_equal(&U64::zero())));
-        let safe_count = U64::ternary(&active_level, &winner_count, &U64::one());
-        let share = &layer_net / &safe_count;
-        let remainder = &layer_net % &safe_count;
-        let mut ordinal = U64::<E>::zero();
-        for seat in 0..MAX_SEATS {
-            let winner = &active_level & &winners[seat];
-            let bonus = &winner & &ordinal.is_less_than(&remainder);
-            let amount = U64::ternary(
-                &winner,
-                &share.add_checked(&U64::ternary(&bonus, &U64::one(), &U64::zero())),
-                &U64::zero(),
-            );
-            payouts[seat] = payouts[seat].add_checked(&amount);
-            winner_bits[seat] |= winner.clone();
-            ordinal = ordinal.add_checked(&U64::ternary(&winner, &U64::one(), &U64::zero()));
+        let board_amounts = if rit {
+            let secondary_amount = &layer_net / &U64::constant(ConsoleU64::new(2));
+            let primary_amount = layer_net.sub_checked(&secondary_amount);
+            vec![primary_amount, secondary_amount]
+        } else {
+            vec![layer_net]
+        };
+        for (board_index, board_amount) in board_amounts.iter().enumerate() {
+            let board_ranks = if board_index == 0 {
+                &ranks
+            } else {
+                &secondary_ranks
+            };
+            let mut best = U64::<E>::zero();
+            for seat in 0..MAX_SEATS {
+                best = U64::ternary(
+                    &(&eligible[seat] & &best.is_less_than(&board_ranks[seat])),
+                    &board_ranks[seat],
+                    &best,
+                );
+            }
+            let winners = eligible
+                .iter()
+                .enumerate()
+                .map(|(seat, eligible)| eligible & &board_ranks[seat].is_equal(&best))
+                .collect::<Vec<_>>();
+            let winner_count = winners.iter().fold(U64::<E>::zero(), |sum, winner| {
+                sum.add_checked(&U64::ternary(winner, &U64::one(), &U64::zero()))
+            });
+            assert_true(&(&active_level.clone().not() | &winner_count.is_not_equal(&U64::zero())));
+            let safe_count = U64::ternary(&active_level, &winner_count, &U64::one());
+            let share = board_amount / &safe_count;
+            let remainder = board_amount % &safe_count;
+            let mut ordinal = U64::<E>::zero();
+            for seat in 0..MAX_SEATS {
+                let winner = &active_level & &winners[seat];
+                let bonus = &winner & &ordinal.is_less_than(&remainder);
+                let amount = U64::ternary(
+                    &winner,
+                    &share.add_checked(&U64::ternary(&bonus, &U64::one(), &U64::zero())),
+                    &U64::zero(),
+                );
+                payouts[seat] = payouts[seat].add_checked(&amount);
+                winner_bits[seat] |= winner.clone();
+                ordinal = ordinal.add_checked(&U64::ternary(&winner, &U64::one(), &U64::zero()));
+            }
         }
     }
     let payout_sum = payouts
@@ -1479,8 +1898,12 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
     assert_true(&lineage.is_not_equal(&CircuitField::zero()));
     assert_true(&schedule.is_not_equal(&CircuitField::zero()));
     let action = U16::<E>::new(Mode::Private, ConsoleU16::new(witness.ready.action_index));
-    let pre_overlay = E::hash_psd8(&[
-        domain(SHOWDOWN_READY_OVERLAY_DOMAIN),
+    let mut pre_overlay_fields = vec![
+        domain(if rit {
+            SHOWDOWN_READY_RIT_OVERLAY_DOMAIN
+        } else {
+            SHOWDOWN_READY_OVERLAY_DOMAIN
+        }),
         opening,
         pre_state.clone(),
         pre.table_id.clone(),
@@ -1489,8 +1912,12 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
         pre.dealt_mask.to_field(),
         lineage,
         schedule,
-        cards_root,
-    ]);
+    ];
+    if rit {
+        pre_overlay_fields.push(ready_shared.to_field());
+    }
+    pre_overlay_fields.push(cards_root);
+    let pre_overlay = E::hash_psd8(&pre_overlay_fields);
     assert_eq(pre_overlay.clone(), public[PI_PRE_OVERLAY].clone());
     let reveal_lifecycle = inject_reveal_lifecycle(&witness.pre_lifecycle);
     assert_eq(reveal_lifecycle.table_id.clone(), pre.table_id.clone());
@@ -1588,7 +2015,11 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
     );
     assert_eq(post_state.clone(), public[PI_POST_STATE].clone());
     let mut custody_fields = vec![
-        domain(SHOWDOWN_CUSTODY_DOMAIN),
+        domain(if rit {
+            SHOWDOWN_RIT_CUSTODY_DOMAIN
+        } else {
+            SHOWDOWN_CUSTODY_DOMAIN
+        }),
         pre.table_id.clone(),
         pre.hand_id.to_field(),
         post.call_seq.to_field(),
@@ -1610,7 +2041,11 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
     let custody = E::hash_psd8(&custody_fields);
     assert_eq(custody.clone(), public[PI_CUSTODY].clone());
     let settlement = E::hash_psd8(&[
-        domain(SHOWDOWN_SETTLEMENT_DOMAIN),
+        domain(if rit {
+            SHOWDOWN_RIT_SETTLEMENT_DOMAIN
+        } else {
+            SHOWDOWN_SETTLEMENT_DOMAIN
+        }),
         pre.table_id.clone(),
         pre.hand_id.to_field(),
         post.call_seq.to_field(),
@@ -1697,7 +2132,11 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownTerminalWitness) 
         hash_async_transition_circuit(&transition),
         public[PI_TRANSITION].clone(),
     );
-    let mut nullifier = vec![domain(SHOWDOWN_TERMINAL_NULLIFIER_DOMAIN)];
+    let mut nullifier = vec![domain(if rit {
+        SHOWDOWN_TERMINAL_RIT_NULLIFIER_DOMAIN
+    } else {
+        SHOWDOWN_TERMINAL_NULLIFIER_DOMAIN
+    })];
     nullifier.extend(public[PI_CIRCUIT..PI_NULLIFIER].iter().cloned());
     assert_eq(E::hash_psd8(&nullifier), public[PI_NULLIFIER].clone());
 }
@@ -1712,7 +2151,23 @@ pub fn evaluate_showdown_terminal_assignment(
         .into_iter()
         .map(|value| CircuitField::new(Mode::Public, value))
         .collect::<Vec<_>>();
-    emit_constraints(&public, witness);
+    emit_constraints(&public, witness, false);
+    let satisfied = E::is_satisfied();
+    let assignment = E::eject_assignment_and_reset();
+    (satisfied, assignment)
+}
+
+pub fn evaluate_showdown_terminal_rit_assignment(
+    inputs: &ShowdownTerminalRitPublicInputs,
+    witness: &ShowdownTerminalRitWitness,
+) -> (bool, Assignment<<E as Environment>::BaseField>) {
+    E::initialize_global_constants();
+    let public = inputs
+        .to_console_fields()
+        .into_iter()
+        .map(|value| CircuitField::new(Mode::Public, value))
+        .collect::<Vec<_>>();
+    emit_constraints(&public, witness, true);
     let satisfied = E::is_satisfied();
     let assignment = E::eject_assignment_and_reset();
     (satisfied, assignment)
@@ -1721,6 +2176,10 @@ pub fn evaluate_showdown_terminal_assignment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const fn card(rank: u8, suit: u8) -> u8 {
+        (rank - 2) * 4 + suit
+    }
 
     fn fixture() -> (ShowdownTerminalPublicInputs, ShowdownTerminalWitness) {
         let table = NativeField::from_u64(3_000);
@@ -1810,6 +2269,8 @@ mod tests {
             deck_lineage_root: NativeField::from_u64(3_004),
             reveal_schedule_root: NativeField::from_u64(3_005),
             board: [0, 5, 10, 15, 20],
+            second_board: [NO_CARD; 5],
+            shared_prefix_len: 0,
             hole_cards,
         };
         let pre_lifecycle = RevealLifecycle {
@@ -1865,6 +2326,29 @@ mod tests {
         (public, witness)
     }
 
+    fn rit_fixture() -> (ShowdownTerminalRitPublicInputs, ShowdownTerminalRitWitness) {
+        let (_, mut witness) = fixture();
+        witness.rules.rit_mode = 1;
+        witness.pre_global.rules_root = hash_rules_native(&witness.rules).unwrap();
+        witness.pre_global.runout_count = 2;
+        witness.pre_global.shared_prefix_len = 3;
+        witness.pre_global.second_board_cards_count = 5;
+        witness.pre_global.cards_dealt = 13;
+        witness.ready.shared_prefix_len = 3;
+        witness.ready.second_board = [0, 5, 10, 25, 30];
+        witness.ready.economic_state_root = compose_state_root_native(
+            hash_reveal_global_native(&witness.pre_global).unwrap(),
+            compute_full_seat_root_native(&witness.seats, 3).unwrap(),
+            hash_bet_vector_native(3, &[0; MAX_SEATS]).unwrap(),
+        )
+        .unwrap();
+        witness.pre_lifecycle.overlay_root = witness.ready.rit_digest(3).unwrap();
+        let manifest = NativeField::from_u64(3_009);
+        complete_showdown_terminal_rit_witness(&mut witness, manifest).unwrap();
+        let public = derive_showdown_terminal_rit_public_inputs(&witness, manifest).unwrap();
+        (public, witness)
+    }
+
     #[test]
     fn seven_card_evaluator_orders_major_categories_and_wheel() {
         let straight_flush = evaluate_seven_cards([32, 36, 40, 44, 48, 1, 6]).unwrap();
@@ -1875,6 +2359,183 @@ mod tests {
         assert!(straight_flush > quads);
         assert!(quads > full_house);
         assert!(wheel > trips);
+    }
+
+    #[test]
+    fn rit_terminal_splits_each_pot_across_two_authenticated_boards() {
+        let (public, witness) = rit_fixture();
+        validate_showdown_terminal_rit_native(&public, &witness).unwrap();
+        assert_ne!(public.circuit_id, showdown_terminal_circuit_id());
+        assert_eq!(public.cards_root, witness.ready.rit_cards_root(3).unwrap());
+        assert_eq!(public.gross_pot, 250);
+        #[cfg(feature = "r1cs-tests")]
+        assert!(evaluate_showdown_terminal_rit_assignment(&public, &witness).0);
+    }
+
+    #[test]
+    fn rit_terminal_rejects_second_board_and_runout_splices() {
+        let (public, witness) = rit_fixture();
+        let mut changed = witness.clone();
+        changed.ready.second_board[4] = 31;
+        assert!(validate_showdown_terminal_rit_native(&public, &changed).is_err());
+        let mut changed = witness;
+        changed.pre_global.shared_prefix_len = 2;
+        assert!(validate_showdown_terminal_rit_native(&public, &changed).is_err());
+        #[cfg(feature = "r1cs-tests")]
+        assert!(!evaluate_showdown_terminal_rit_assignment(&public, &changed).0);
+    }
+
+    #[test]
+    fn seven_card_evaluator_selects_exact_kickers_and_same_suit_straights() {
+        let cases = [
+            (
+                [
+                    card(8, 2),
+                    card(9, 2),
+                    card(10, 2),
+                    card(11, 2),
+                    card(12, 2),
+                    card(14, 0),
+                    card(2, 1),
+                ],
+                encode_score(8, [12, 0, 0, 0, 0]),
+            ),
+            (
+                [
+                    card(9, 0),
+                    card(9, 1),
+                    card(9, 2),
+                    card(9, 3),
+                    card(14, 0),
+                    card(13, 1),
+                    card(12, 2),
+                ],
+                encode_score(7, [9, 14, 0, 0, 0]),
+            ),
+            (
+                [
+                    card(14, 0),
+                    card(14, 1),
+                    card(14, 2),
+                    card(13, 0),
+                    card(13, 1),
+                    card(13, 2),
+                    card(12, 3),
+                ],
+                encode_score(6, [14, 13, 0, 0, 0]),
+            ),
+            (
+                [
+                    card(14, 1),
+                    card(11, 1),
+                    card(9, 1),
+                    card(6, 1),
+                    card(2, 1),
+                    card(13, 0),
+                    card(12, 2),
+                ],
+                encode_score(5, [14, 11, 9, 6, 2]),
+            ),
+            (
+                [
+                    card(14, 0),
+                    card(2, 1),
+                    card(3, 2),
+                    card(4, 3),
+                    card(5, 0),
+                    card(13, 1),
+                    card(12, 2),
+                ],
+                encode_score(4, [5, 0, 0, 0, 0]),
+            ),
+            (
+                [
+                    card(14, 0),
+                    card(14, 1),
+                    card(13, 0),
+                    card(13, 1),
+                    card(12, 0),
+                    card(12, 1),
+                    card(11, 2),
+                ],
+                encode_score(2, [14, 13, 12, 0, 0]),
+            ),
+        ];
+        for (cards, expected) in cases {
+            assert_eq!(evaluate_seven_cards(cards).unwrap(), expected);
+        }
+    }
+
+    #[cfg(feature = "r1cs-tests")]
+    #[test]
+    fn seven_card_r1cs_matches_native_for_all_critical_selection_cases() {
+        E::initialize_global_constants();
+        let cases = [
+            [
+                card(8, 2),
+                card(9, 2),
+                card(10, 2),
+                card(11, 2),
+                card(12, 2),
+                card(14, 0),
+                card(2, 1),
+            ],
+            [
+                card(9, 0),
+                card(9, 1),
+                card(9, 2),
+                card(9, 3),
+                card(14, 0),
+                card(13, 1),
+                card(12, 2),
+            ],
+            [
+                card(14, 0),
+                card(14, 1),
+                card(14, 2),
+                card(13, 0),
+                card(13, 1),
+                card(13, 2),
+                card(12, 3),
+            ],
+            [
+                card(14, 1),
+                card(11, 1),
+                card(9, 1),
+                card(6, 1),
+                card(2, 1),
+                card(13, 0),
+                card(12, 2),
+            ],
+            [
+                card(14, 0),
+                card(2, 1),
+                card(3, 2),
+                card(4, 3),
+                card(5, 0),
+                card(13, 1),
+                card(12, 2),
+            ],
+            [
+                card(14, 0),
+                card(14, 1),
+                card(13, 0),
+                card(13, 1),
+                card(12, 0),
+                card(12, 1),
+                card(11, 2),
+            ],
+        ];
+        for cards in cases {
+            let injected = cards.map(|value| U8::<E>::new(Mode::Private, ConsoleU8::new(value)));
+            let actual = seven_card_rank(&injected);
+            let expected = U64::<E>::constant(ConsoleU64::new(
+                evaluate_seven_cards(cards).expect("valid critical hand"),
+            ));
+            assert_eq(actual.to_field(), expected.to_field());
+        }
+        assert!(E::is_satisfied());
+        E::reset();
     }
 
     #[test]
@@ -1906,6 +2567,8 @@ mod tests {
             deck_lineage_root: NativeField::from_u64(6),
             reveal_schedule_root: NativeField::from_u64(7),
             board: [0, 1, 2, 3, 4],
+            second_board: [NO_CARD; 5],
+            shared_prefix_len: 0,
             hole_cards: [[NO_CARD; 2]; MAX_SEATS],
         };
         ready.hole_cards[0] = [5, 6];

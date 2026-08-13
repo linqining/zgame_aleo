@@ -1,0 +1,18 @@
+[package]
+name = "aleo-deployment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Authenticated Aleo-native Varuna deployment manifests and key artifacts"
+
+[dependencies]
+aleo-coordinator = { path = "../aleo-coordinator" }
+aleo-finality = { path = "../aleo-finality" }
+aleo-varuna = { path = "../aleo-varuna" }
+blake2.workspace = true
+borsh.workspace = true
+snarkvm-console.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+snarkvm-synthesizer-program = "=4.7.3"

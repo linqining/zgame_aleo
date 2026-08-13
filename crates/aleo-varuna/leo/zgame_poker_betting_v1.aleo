@@ -60,6 +60,18 @@ mapping showdown_terminal_vk:
     key as u8.public;
     value as [u8; 673u32].public;
 
+mapping showdown_ready_vk:
+    key as u8.public;
+    value as [u8; 673u32].public;
+
+mapping showdown_ready_rit_vk:
+    key as u8.public;
+    value as [u8; 673u32].public;
+
+mapping showdown_terminal_rit_vk:
+    key as u8.public;
+    value as [u8; 673u32].public;
+
 function initialize_betting_v1:
     input r0 as [u8; 673u32].private;
     input r1 as [u8; 673u32].private;
@@ -73,8 +85,11 @@ function initialize_betting_v1:
     input r9 as [u8; 673u32].private;
     input r10 as [u8; 673u32].private;
     input r11 as [u8; 673u32].private;
-    async initialize_betting_v1 r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 self.caller into r12;
-    output r12 as zgame_poker_betting_v1.aleo/initialize_betting_v1.future;
+    input r12 as [u8; 673u32].private;
+    input r13 as [u8; 673u32].private;
+    input r14 as [u8; 673u32].private;
+    async initialize_betting_v1 r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 self.caller into r15;
+    output r15 as zgame_poker_betting_v1.aleo/initialize_betting_v1.future;
 
 finalize initialize_betting_v1:
     input r0 as [u8; 673u32].public;
@@ -89,11 +104,14 @@ finalize initialize_betting_v1:
     input r9 as [u8; 673u32].public;
     input r10 as [u8; 673u32].public;
     input r11 as [u8; 673u32].public;
-    input r12 as address.public;
-    get.or_use initialized[0u8] false into r13;
-    assert.eq r13 false;
+    input r12 as [u8; 673u32].public;
+    input r13 as [u8; 673u32].public;
+    input r14 as [u8; 673u32].public;
+    input r15 as address.public;
+    get.or_use initialized[0u8] false into r16;
+    assert.eq r16 false;
     set true into initialized[0u8];
-    set r12 into protocol_admin[0u8];
+    set r15 into protocol_admin[0u8];
     set r0 into check_continue_vk[0u8];
     set r1 into call_continue_vk[0u8];
     set r2 into raise_continue_vk[0u8];
@@ -106,6 +124,9 @@ finalize initialize_betting_v1:
     set r9 into betting_timeout_terminal_vk[0u8];
     set r10 into next_hand_vk[0u8];
     set r11 into showdown_terminal_vk[0u8];
+    set r12 into showdown_ready_vk[0u8];
+    set r13 into showdown_ready_rit_vk[0u8];
+    set r14 into showdown_terminal_rit_vk[0u8];
 
 function apply_check_continue_v1:
     input r0 as [field; 22u32].private;
@@ -437,7 +458,7 @@ finalize apply_next_hand_v1:
     input r2 as zgame_poker_state_v1.aleo/commit_next_hand_v1.future;
     assert.eq r0[0u32] 1field;
     assert.eq r0[1u32] 1field;
-    assert.eq r0[2u32] 2242021237464512735065662186785955072717137285622777804409558460028135928730field;
+    assert.eq r0[2u32] 4527295845760670668854292486541022158403906197089757369768595729275788189842field;
     assert.eq r0[3u32] r2.arguments[0u32].manifest_digest;
     assert.eq r0[4u32] r2.arguments[0u32].table_id;
     assert.eq r0[5u32] r2.arguments[0u32].pre_hand_id;
@@ -457,25 +478,108 @@ finalize apply_next_hand_v1:
     assert.eq r5 true;
     await r2;
 
+function apply_showdown_ready_v1:
+    input r0 as [field; 25u32].private;
+    input r1 as [u8; 957u32].private;
+    input r2 as address.private;
+    cast r2 into r3 as field;
+    cast r0[2u32] r0[3u32] r0[4u32] r0[5u32] r0[6u32] r0[7u32] r0[8u32] r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r3 r0[20u32] r0[21u32] r0[23u32] r0[22u32] r0[24u32] into r4 as zgame_poker_state_v1.aleo/head_effect_v1;
+    cast r0[14u32] r0[15u32] r0[16u32] r0[20u32] r0[21u32] into r5 as zgame_poker_state_v1.aleo/ready_overlay_effect_v1;
+    call zgame_poker_state_v1.aleo/commit_showdown_ready_v1 r4 r5 into r6;
+    async apply_showdown_ready_v1 r0 r1 r2 r6 into r7;
+    output r7 as zgame_poker_betting_v1.aleo/apply_showdown_ready_v1.future;
+
+finalize apply_showdown_ready_v1:
+    input r0 as [field; 25u32].public;
+    input r1 as [u8; 957u32].public;
+    input r2 as address.public;
+    input r3 as zgame_poker_state_v1.aleo/commit_showdown_ready_v1.future;
+    assert.eq r0[0u32] 1field;
+    assert.eq r0[1u32] 1field;
+    assert.eq r0[2u32] 5092244714223111285689941580354500928786500548667024715579132484263926707282field;
+    cast r2 into r4 as field;
+    assert.eq r4 r3.arguments[0u32].authority;
+    assert.eq r0[3u32] r3.arguments[0u32].manifest_digest;
+    assert.eq r0[4u32] r3.arguments[0u32].table_id;
+    assert.eq r0[8u32] r3.arguments[0u32].pre_state_root;
+    assert.eq r0[8u32] r3.arguments[0u32].post_state_root;
+    assert.eq r0[14u32] r3.arguments[1u32].pre_action_index;
+    assert.eq r0[15u32] r3.arguments[1u32].post_action_index;
+    assert.eq r0[16u32] r3.arguments[1u32].opening_root;
+    assert.eq r0[20u32] r3.arguments[1u32].pre_root;
+    assert.eq r0[21u32] r3.arguments[1u32].post_root;
+    assert.eq r0[22u32] r3.arguments[0u32].timeout_blocks;
+    assert.eq r0[23u32] r3.arguments[0u32].transition_commitment;
+    assert.eq r0[24u32] r3.arguments[0u32].nullifier;
+    get initialized[0u8] into r5;
+    assert.eq r5 true;
+    get showdown_ready_vk[0u8] into r6;
+    snark.verify r6 25u8 r0 r1 into r7;
+    assert.eq r7 true;
+    await r3;
+
+function apply_showdown_ready_rit_v1:
+    input r0 as [field; 25u32].private;
+    input r1 as [u8; 957u32].private;
+    input r2 as address.private;
+    cast r2 into r3 as field;
+    cast r0[2u32] r0[3u32] r0[4u32] r0[5u32] r0[6u32] r0[7u32] r0[8u32] r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r3 r0[20u32] r0[21u32] r0[23u32] r0[22u32] r0[24u32] into r4 as zgame_poker_state_v1.aleo/head_effect_v1;
+    cast r0[14u32] r0[15u32] r0[16u32] r0[20u32] r0[21u32] into r5 as zgame_poker_state_v1.aleo/ready_overlay_effect_v1;
+    call zgame_poker_state_v1.aleo/commit_showdown_ready_v1 r4 r5 into r6;
+    async apply_showdown_ready_rit_v1 r0 r1 r2 r6 into r7;
+    output r7 as zgame_poker_betting_v1.aleo/apply_showdown_ready_rit_v1.future;
+
+finalize apply_showdown_ready_rit_v1:
+    input r0 as [field; 25u32].public;
+    input r1 as [u8; 957u32].public;
+    input r2 as address.public;
+    input r3 as zgame_poker_state_v1.aleo/commit_showdown_ready_v1.future;
+    assert.eq r0[0u32] 1field;
+    assert.eq r0[1u32] 1field;
+    assert.eq r0[2u32] 2563107729633599737917162762864339238636600083658522952125552115048995050082field;
+    cast r2 into r4 as field;
+    assert.eq r4 r3.arguments[0u32].authority;
+    assert.eq r0[3u32] r3.arguments[0u32].manifest_digest;
+    assert.eq r0[4u32] r3.arguments[0u32].table_id;
+    assert.eq r0[8u32] r3.arguments[0u32].pre_state_root;
+    assert.eq r0[8u32] r3.arguments[0u32].post_state_root;
+    assert.eq r0[14u32] r3.arguments[1u32].pre_action_index;
+    assert.eq r0[15u32] r3.arguments[1u32].post_action_index;
+    assert.eq r0[16u32] r3.arguments[1u32].opening_root;
+    assert.eq r0[20u32] r3.arguments[1u32].pre_root;
+    assert.eq r0[21u32] r3.arguments[1u32].post_root;
+    assert.eq r0[22u32] r3.arguments[0u32].timeout_blocks;
+    assert.eq r0[23u32] r3.arguments[0u32].transition_commitment;
+    assert.eq r0[24u32] r3.arguments[0u32].nullifier;
+    get initialized[0u8] into r5;
+    assert.eq r5 true;
+    get showdown_ready_rit_vk[0u8] into r6;
+    snark.verify r6 25u8 r0 r1 into r7;
+    assert.eq r7 true;
+    await r3;
+
 function apply_showdown_terminal_v1:
     input r0 as [field; 29u32].private;
     input r1 as [u8; 957u32].private;
     cast r0[2u32] r0[3u32] r0[4u32] r0[5u32] r0[6u32] r0[7u32] r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r0[13u32] 0field r0[22u32] r0[23u32] r0[27u32] r0[26u32] r0[28u32] into r2 as zgame_poker_state_v1.aleo/terminal_head_effect_v1;
-    cast 0u8 r0[14u32] r0[24u32] r0[25u32] into r3 as zgame_poker_state_v1.aleo/terminal_receipt_effect_v1;
-    call zgame_poker_state_v1.aleo/commit_terminal_v1 r2 r3 into r4;
+    cast r0[13u32] r0[14u32] r0[19u32] r0[20u32] r0[24u32] r0[25u32] into r3 as zgame_poker_state_v1.aleo/showdown_receipt_effect_v1;
+    call zgame_poker_state_v1.aleo/commit_showdown_terminal_v1 r2 r3 into r4;
     async apply_showdown_terminal_v1 r0 r1 r4 into r5;
     output r5 as zgame_poker_betting_v1.aleo/apply_showdown_terminal_v1.future;
 
 finalize apply_showdown_terminal_v1:
     input r0 as [field; 29u32].public;
     input r1 as [u8; 957u32].public;
-    input r2 as zgame_poker_state_v1.aleo/commit_terminal_v1.future;
+    input r2 as zgame_poker_state_v1.aleo/commit_showdown_terminal_v1.future;
     assert.eq r0[0u32] 1field;
     assert.eq r0[1u32] 1field;
     assert.eq r0[2u32] 13313932744336215547354108929284637242758480382972043500645935275090799858field;
     assert.eq r0[3u32] r2.arguments[0u32].manifest_digest;
     assert.eq r0[4u32] r2.arguments[0u32].table_id;
-    assert.eq r0[14u32] r2.arguments[1u32].winner;
+    assert.eq r0[13u32] r2.arguments[1u32].winner_mask;
+    assert.eq r0[14u32] r2.arguments[1u32].gross_pot;
+    assert.eq r0[19u32] r2.arguments[1u32].ranks_root;
+    assert.eq r0[20u32] r2.arguments[1u32].payouts_root;
     assert.eq r0[22u32] r2.arguments[0u32].pre_overlay_root;
     assert.eq r0[23u32] r2.arguments[0u32].post_overlay_root;
     assert.eq r0[24u32] r2.arguments[1u32].custody_commitment;
@@ -486,6 +590,42 @@ finalize apply_showdown_terminal_v1:
     get initialized[0u8] into r3;
     assert.eq r3 true;
     get showdown_terminal_vk[0u8] into r4;
+    snark.verify r4 29u8 r0 r1 into r5;
+    assert.eq r5 true;
+    await r2;
+
+function apply_showdown_terminal_rit_v1:
+    input r0 as [field; 29u32].private;
+    input r1 as [u8; 957u32].private;
+    cast r0[2u32] r0[3u32] r0[4u32] r0[5u32] r0[6u32] r0[7u32] r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r0[13u32] 0field r0[22u32] r0[23u32] r0[27u32] r0[26u32] r0[28u32] into r2 as zgame_poker_state_v1.aleo/terminal_head_effect_v1;
+    cast r0[13u32] r0[14u32] r0[19u32] r0[20u32] r0[24u32] r0[25u32] into r3 as zgame_poker_state_v1.aleo/showdown_receipt_effect_v1;
+    call zgame_poker_state_v1.aleo/commit_showdown_terminal_v1 r2 r3 into r4;
+    async apply_showdown_terminal_rit_v1 r0 r1 r4 into r5;
+    output r5 as zgame_poker_betting_v1.aleo/apply_showdown_terminal_rit_v1.future;
+
+finalize apply_showdown_terminal_rit_v1:
+    input r0 as [field; 29u32].public;
+    input r1 as [u8; 957u32].public;
+    input r2 as zgame_poker_state_v1.aleo/commit_showdown_terminal_v1.future;
+    assert.eq r0[0u32] 1field;
+    assert.eq r0[1u32] 1field;
+    assert.eq r0[2u32] 2751625434323481196063622576293135158718434120731572714027493519507897316939field;
+    assert.eq r0[3u32] r2.arguments[0u32].manifest_digest;
+    assert.eq r0[4u32] r2.arguments[0u32].table_id;
+    assert.eq r0[13u32] r2.arguments[1u32].winner_mask;
+    assert.eq r0[14u32] r2.arguments[1u32].gross_pot;
+    assert.eq r0[19u32] r2.arguments[1u32].ranks_root;
+    assert.eq r0[20u32] r2.arguments[1u32].payouts_root;
+    assert.eq r0[22u32] r2.arguments[0u32].pre_overlay_root;
+    assert.eq r0[23u32] r2.arguments[0u32].post_overlay_root;
+    assert.eq r0[24u32] r2.arguments[1u32].custody_commitment;
+    assert.eq r0[25u32] r2.arguments[1u32].settlement_commitment;
+    assert.eq r0[26u32] r2.arguments[0u32].timeout_blocks;
+    assert.eq r0[27u32] r2.arguments[0u32].transition_commitment;
+    assert.eq r0[28u32] r2.arguments[0u32].nullifier;
+    get initialized[0u8] into r3;
+    assert.eq r3 true;
+    get showdown_terminal_rit_vk[0u8] into r4;
     snark.verify r4 29u8 r0 r1 into r5;
     assert.eq r5 true;
     await r2;

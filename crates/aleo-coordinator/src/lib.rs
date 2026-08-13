@@ -12,20 +12,22 @@ use std::{
 };
 
 use aleo_finality::{
-    AleoTableHead, ConfirmedOperation, Digest, FinalityError, FinalityState, HeadProgression,
-    ProofJob, ReconcileOutcome,
+    AleoTableHead, ConfirmedOperation, DEFAULT_PROVING_LEASE_SECONDS, Digest, FinalityError,
+    FinalityState, HeadProgression, ProofJob, ProvingFence, ProvingLease, ReconcileOutcome,
 };
 use blake2::{Blake2b512, Digest as BlakeDigest};
 use borsh::{BorshDeserialize, BorshSerialize};
 use thiserror::Error;
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 3;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROOF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRANSACTION_BYTES: usize = 4 * 1024 * 1024;
-const PROVING_PAYLOAD_SCHEMA_VERSION: u16 = 1;
+const MAX_TENTATIVE_STATE_BYTES: usize = 16 * 1024 * 1024;
+const PROVING_PAYLOAD_SCHEMA_VERSION: u16 = 2;
+const TENTATIVE_STATE_SCHEMA_VERSION: u16 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
 pub enum RelationKind {
     CheckContinue,
     CallContinue,
@@ -38,6 +40,33 @@ pub enum RelationKind {
     BettingTimeoutTerminal,
     NextHand,
     ShowdownTerminal,
+    ShowdownReady,
+    ShowdownReadyRit,
+    ShowdownTerminalRit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+pub enum EffectKind {
+    Continue = 1,
+    RoundAdvance = 2,
+    Terminal = 3,
+    NextHand = 4,
+    ShowdownReady = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+pub enum AuthorityPolicy {
+    ActorSigner = 1,
+    TableOperator = 2,
+    Permissionless = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum FinalityPolicy {
+    BoundedAsync,
+    ConfirmedOnly(ConfirmedOperation),
 }
 
 impl RelationKind {
@@ -49,7 +78,9 @@ impl RelationKind {
             Self::CheckRoundAdvance => 25,
             Self::FoldUncontestedTerminal | Self::BettingTimeoutTerminal => 28,
             Self::NextHand => 28,
-            Self::ShowdownTerminal => 28,
+            Self::ShowdownTerminal | Self::ShowdownTerminalRit => 28,
+            Self::ShowdownReady => 24,
+            Self::ShowdownReadyRit => 24,
         }
     }
 
@@ -66,11 +97,138 @@ impl RelationKind {
                 Some(ConfirmedOperation::Timeout)
             }
             Self::FoldUncontestedTerminal => Some(ConfirmedOperation::TerminalSettlement),
-            Self::ShowdownTerminal => Some(ConfirmedOperation::TerminalSettlement),
+            Self::ShowdownTerminal | Self::ShowdownTerminalRit => {
+                Some(ConfirmedOperation::TerminalSettlement)
+            }
             Self::NextHand => Some(ConfirmedOperation::NextHand),
+            Self::ShowdownReady => None,
+            Self::ShowdownReadyRit => None,
             _ => None,
         }
     }
+
+    pub const fn effect_kind(self) -> EffectKind {
+        match self {
+            Self::CheckContinue
+            | Self::CallContinue
+            | Self::RaiseContinue
+            | Self::BetContinue
+            | Self::FoldContinue
+            | Self::BettingTimeoutContinue => EffectKind::Continue,
+            Self::CheckRoundAdvance => EffectKind::RoundAdvance,
+            Self::FoldUncontestedTerminal
+            | Self::BettingTimeoutTerminal
+            | Self::ShowdownTerminal
+            | Self::ShowdownTerminalRit => EffectKind::Terminal,
+            Self::NextHand => EffectKind::NextHand,
+            Self::ShowdownReady | Self::ShowdownReadyRit => EffectKind::ShowdownReady,
+        }
+    }
+
+    pub const fn authority_policy(self) -> AuthorityPolicy {
+        match self {
+            Self::BettingTimeoutContinue
+            | Self::BettingTimeoutTerminal
+            | Self::ShowdownTerminal
+            | Self::ShowdownTerminalRit => AuthorityPolicy::Permissionless,
+            Self::NextHand => AuthorityPolicy::TableOperator,
+            _ => AuthorityPolicy::ActorSigner,
+        }
+    }
+
+    pub const fn finality_policy(self) -> FinalityPolicy {
+        match self.confirmed_operation() {
+            Some(operation) => FinalityPolicy::ConfirmedOnly(operation),
+            None => FinalityPolicy::BoundedAsync,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedRelationDeployment {
+    pub relation: RelationKind,
+    pub parent: RelationBinding,
+    pub overlay: Option<RelationBinding>,
+    pub leo_program: String,
+    pub leo_function: String,
+    pub effect_kind: EffectKind,
+    pub authority_policy: AuthorityPolicy,
+    pub finality_policy: FinalityPolicy,
+    pub artifact_digest: Digest,
+}
+
+impl AuthenticatedRelationDeployment {
+    pub fn validate(&self) -> Result<()> {
+        self.parent.validate()?;
+        if self.parent.public_input_count != self.relation.parent_public_input_count()
+            || self
+                .overlay
+                .as_ref()
+                .map(|binding| binding.public_input_count)
+                != self.relation.overlay_public_input_count()
+            || self
+                .overlay
+                .as_ref()
+                .is_some_and(|binding| binding.manifest_digest != self.parent.manifest_digest)
+            || self.leo_program.is_empty()
+            || self.leo_function.is_empty()
+            || self.effect_kind != self.relation.effect_kind()
+            || self.authority_policy != self.relation.authority_policy()
+            || self.artifact_digest == [0; 32]
+            || self.finality_policy != self.relation.finality_policy()
+        {
+            return Err(RepositoryError::Corruption(
+                "authenticated relation deployment is not canonical".into(),
+            ));
+        }
+        if let Some(overlay) = &self.overlay {
+            overlay.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn worker_binding(&self) -> WorkerBinding {
+        WorkerBinding {
+            relation: self.relation,
+            parent_circuit_id: self.parent.circuit_id,
+            parent_manifest_digest: self.parent.manifest_digest,
+            overlay: self
+                .overlay
+                .as_ref()
+                .map(|binding| (binding.circuit_id, binding.manifest_digest)),
+        }
+    }
+
+    fn validate_payload(&self, payload: &ProvingPayload) -> Result<()> {
+        self.validate()?;
+        if payload.relation != self.relation
+            || payload.parent != self.parent
+            || payload.overlay != self.overlay
+        {
+            return Err(RepositoryError::Corruption(
+                "typed proving payload differs from authenticated deployment manifest".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub trait DeploymentRegistry {
+    fn relation(
+        &self,
+        relation: RelationKind,
+    ) -> std::result::Result<AuthenticatedRelationDeployment, String>;
+}
+
+fn authenticated_deployment<R: DeploymentRegistry>(
+    registry: &R,
+    payload: &ProvingPayload,
+) -> Result<AuthenticatedRelationDeployment> {
+    let deployment = registry
+        .relation(payload.relation)
+        .map_err(RepositoryError::Adapter)?;
+    deployment.validate_payload(payload)?;
+    Ok(deployment)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -78,6 +236,35 @@ pub struct RelationBinding {
     pub circuit_id: Digest,
     pub manifest_digest: Digest,
     pub public_input_count: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct LeoPublicStatement {
+    /// Exact little-endian canonical field encodings, including the leading
+    /// Leo `1field` verifier convention.
+    pub fields: Vec<Digest>,
+}
+
+impl LeoPublicStatement {
+    pub fn validate(&self, binding: &RelationBinding) -> Result<()> {
+        if self.fields.len() != usize::from(binding.public_input_count) + 1
+            || self.fields.first().copied() != Some(one_field_digest())
+            || self.fields.get(2).copied() != Some(binding.circuit_id)
+            || self.fields.get(3).copied() != Some(binding.manifest_digest)
+            || self.fields.iter().any(|field| field == &[0xff; 32])
+        {
+            return Err(RepositoryError::Corruption(
+                "Leo public statement differs from its authenticated relation binding".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn one_field_digest() -> Digest {
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    one
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,10 +311,85 @@ pub struct ProvingPayload {
     pub relation: RelationKind,
     pub parent: RelationBinding,
     pub overlay: Option<RelationBinding>,
+    pub parent_statement: LeoPublicStatement,
+    pub overlay_statement: Option<LeoPublicStatement>,
     pub pre_head: aleo_finality::LogicalHead,
     pub post_head: aleo_finality::LogicalHead,
     pub witness_codec: u16,
     pub witness: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedProvingPayload {
+    pub payload: ProvingPayload,
+    pub lease: ProvingLease,
+}
+
+/// Durable adapter-owned poker state material for one tentative head. The
+/// coordinator does not interpret the codec payload, but it authenticates the
+/// complete incremental head that the payload claims to represent.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct TentativeStateArtifact {
+    pub schema_version: u16,
+    pub codec: u16,
+    pub head: aleo_finality::LogicalHead,
+    pub bytes: Vec<u8>,
+}
+
+impl TentativeStateArtifact {
+    pub fn new(codec: u16, head: aleo_finality::LogicalHead, bytes: Vec<u8>) -> Result<Self> {
+        let artifact = Self {
+            schema_version: TENTATIVE_STATE_SCHEMA_VERSION,
+            codec,
+            head,
+            bytes,
+        };
+        artifact.validate()?;
+        Ok(artifact)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.schema_version != TENTATIVE_STATE_SCHEMA_VERSION
+            || self.codec == 0
+            || self.bytes.is_empty()
+        {
+            return Err(RepositoryError::Corruption(
+                "tentative state artifact is not canonical".into(),
+            ));
+        }
+        self.head.validate()?;
+        validate_len(
+            &self.bytes,
+            MAX_TENTATIVE_STATE_BYTES,
+            "tentative poker state",
+        )
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let bytes = borsh::to_vec(self).map_err(|error| {
+            RepositoryError::Corruption(format!("encode tentative state: {error}"))
+        })?;
+        validate_len(
+            &bytes,
+            MAX_TENTATIVE_STATE_BYTES,
+            "encoded tentative poker state",
+        )?;
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        validate_len(
+            bytes,
+            MAX_TENTATIVE_STATE_BYTES,
+            "encoded tentative poker state",
+        )?;
+        let artifact = Self::try_from_slice(bytes).map_err(|error| {
+            RepositoryError::Corruption(format!("decode tentative state: {error}"))
+        })?;
+        artifact.validate()?;
+        Ok(artifact)
+    }
 }
 
 impl ProvingPayload {
@@ -135,6 +397,8 @@ impl ProvingPayload {
         relation: RelationKind,
         parent: RelationBinding,
         overlay: Option<RelationBinding>,
+        parent_statement: LeoPublicStatement,
+        overlay_statement: Option<LeoPublicStatement>,
         pre_head: aleo_finality::LogicalHead,
         post_head: aleo_finality::LogicalHead,
         witness_codec: u16,
@@ -145,6 +409,8 @@ impl ProvingPayload {
             relation,
             parent,
             overlay,
+            parent_statement,
+            overlay_statement,
             pre_head,
             post_head,
             witness_codec,
@@ -177,6 +443,7 @@ impl ProvingPayload {
             )));
         }
         self.parent.validate()?;
+        self.parent_statement.validate(&self.parent)?;
         self.pre_head.validate()?;
         self.post_head.validate()?;
         if self.parent.public_input_count != self.relation.parent_public_input_count()
@@ -185,8 +452,13 @@ impl ProvingPayload {
                 .as_ref()
                 .map(|binding| binding.public_input_count)
                 != self.relation.overlay_public_input_count()
+            || self.overlay.is_some() != self.overlay_statement.is_some()
             || self.witness_codec == 0
             || self.witness.is_empty()
+            || self
+                .overlay
+                .as_ref()
+                .is_some_and(|binding| binding.manifest_digest != self.parent.manifest_digest)
         {
             return Err(RepositoryError::Corruption(
                 "typed proving payload shape is not canonical".into(),
@@ -194,6 +466,12 @@ impl ProvingPayload {
         }
         if let Some(overlay) = &self.overlay {
             overlay.validate()?;
+            self.overlay_statement
+                .as_ref()
+                .ok_or_else(|| {
+                    RepositoryError::Corruption("overlay public statement is missing".into())
+                })?
+                .validate(overlay)?;
         }
         let progression = match self.relation {
             RelationKind::NextHand => HeadProgression::NextHand,
@@ -296,6 +574,7 @@ struct Snapshot {
     schema_version: u32,
     finality: FinalityState,
     outbox: BTreeMap<Digest, SubmissionOutboxEntry>,
+    tentative_states: BTreeMap<Digest, Digest>,
 }
 
 impl Default for Snapshot {
@@ -304,6 +583,7 @@ impl Default for Snapshot {
             schema_version: SCHEMA_VERSION,
             finality: FinalityState::default(),
             outbox: BTreeMap::new(),
+            tentative_states: BTreeMap::new(),
         }
     }
 }
@@ -321,6 +601,7 @@ impl Repository {
         fs::create_dir_all(root.join("payloads"))?;
         fs::create_dir_all(root.join("proofs"))?;
         fs::create_dir_all(root.join("transactions"))?;
+        fs::create_dir_all(root.join("tentative-states"))?;
         let snapshot_path = root.join("coordinator.borsh");
         let mut snapshot = if snapshot_path.exists() {
             let bytes = fs::read(&snapshot_path)?;
@@ -352,44 +633,107 @@ impl Repository {
         self.snapshot.outbox.get(&job_id)
     }
 
+    pub fn tentative_state(&self, job_id: Digest) -> Result<TentativeStateArtifact> {
+        let job = self
+            .snapshot
+            .finality
+            .job(job_id)
+            .ok_or(FinalityError::UnknownJob)?;
+        let digest = self
+            .snapshot
+            .tentative_states
+            .get(&job_id)
+            .copied()
+            .ok_or_else(|| {
+                RepositoryError::Corruption("tentative state index is missing".into())
+            })?;
+        let bytes = self.load_checked(
+            SidecarKind::TentativeState,
+            digest,
+            MAX_TENTATIVE_STATE_BYTES,
+        )?;
+        let artifact = TentativeStateArtifact::decode(&bytes)?;
+        if artifact.head != job.post_head {
+            return Err(RepositoryError::Corruption(
+                "tentative state head differs from proof job post-head".into(),
+            ));
+        }
+        Ok(artifact)
+    }
+
     pub fn register_table(&mut self, head: AleoTableHead) -> Result<()> {
         let mut candidate = self.snapshot.clone();
         candidate.finality.register_table(head)?;
         self.commit(candidate)
     }
 
-    pub fn run_prover_once<P: RelationProver>(
+    pub fn expire_proving_leases(&mut self, now: u64) -> Result<Vec<Digest>> {
+        let mut candidate = self.snapshot.clone();
+        let expired = candidate.finality.expire_proving_leases(now)?;
+        if !expired.is_empty() {
+            self.commit(candidate)?;
+        }
+        Ok(expired)
+    }
+
+    pub fn renew_proving_lease(
+        &mut self,
+        job_id: Digest,
+        fence: &ProvingFence,
+        now: u64,
+        lease_seconds: u64,
+    ) -> Result<ProvingLease> {
+        let mut candidate = self.snapshot.clone();
+        let lease = candidate
+            .finality
+            .renew_proving_lease(job_id, fence, now, lease_seconds)?;
+        self.commit(candidate)?;
+        Ok(lease)
+    }
+
+    pub fn run_prover_once<P: RelationProver, R: DeploymentRegistry>(
         &mut self,
         prover: &mut P,
+        registry: &R,
         now: u64,
         retry_base_seconds: u64,
         retry_max_seconds: u64,
     ) -> Result<Option<Digest>> {
         let binding = prover.binding();
+        let deployment = registry
+            .relation(binding.relation)
+            .map_err(RepositoryError::Adapter)?;
+        deployment.validate()?;
+        if deployment.worker_binding() != binding {
+            return Err(RepositoryError::Corruption(
+                "relation worker differs from authenticated deployment manifest".into(),
+            ));
+        }
         let Some(job_id) =
             self.next_for_worker(binding, now, retry_base_seconds, retry_max_seconds)
         else {
             return Ok(None);
         };
-        let payload = self.claim_for_worker(binding, job_id, now)?;
-        match prover.prove(&payload) {
+        let claimed = self.claim_for_worker(binding, job_id, now)?;
+        match prover.prove(&claimed.payload) {
             Ok(proof) => {
-                self.record_proved(job_id, &proof, now)?;
+                self.record_proved(job_id, &claimed.lease.fence, &proof, now)?;
             }
             Err(ProvingFailure::Retryable(error)) => {
-                self.record_retryable_failure(job_id, error, now)?;
+                self.record_retryable_failure(job_id, &claimed.lease.fence, error, now)?;
             }
             Err(ProvingFailure::Permanent(error)) => {
-                self.record_permanent_failure(job_id, error, now)?;
+                self.record_permanent_failure(job_id, &claimed.lease.fence, error, now)?;
             }
         }
         Ok(Some(job_id))
     }
 
-    pub fn prepare_next_submission<B: AleoTransactionBuilder>(
+    pub fn prepare_next_submission<B: AleoTransactionBuilder, R: DeploymentRegistry>(
         &mut self,
         table_id: Digest,
         builder: &mut B,
+        registry: &R,
         now: u64,
     ) -> Result<Option<Digest>> {
         let Some(job_id) = self
@@ -407,6 +751,7 @@ impl Repository {
             .ok_or(FinalityError::UnknownJob)?
             .clone();
         let payload = self.typed_payload(job_id)?;
+        authenticated_deployment(registry, &payload)?;
         let proof = self.proved_artifact(job_id)?;
         let transaction = builder
             .build_signed(&job, &payload, &proof)
@@ -478,21 +823,51 @@ impl Repository {
             .map(Some)
     }
 
-    pub fn admit(&mut self, job: ProofJob, payload: &[u8]) -> Result<()> {
+    fn admit(
+        &mut self,
+        job: ProofJob,
+        payload: &[u8],
+        state: &TentativeStateArtifact,
+    ) -> Result<()> {
         validate_len(payload, MAX_PAYLOAD_BYTES, "proving payload")?;
-        let digest = payload_digest(payload);
-        if digest != job.proving_payload_digest {
+        let payload_hash = payload_digest(payload);
+        if payload_hash != job.proving_payload_digest {
             return Err(RepositoryError::Corruption(
                 "payload digest differs from proof job".into(),
             ));
         }
-        self.store_sidecar(SidecarKind::Payload, digest, payload)?;
+        state.validate()?;
+        if state.head != job.post_head {
+            return Err(RepositoryError::Corruption(
+                "tentative state head differs from proof job post-head".into(),
+            ));
+        }
+        let state_bytes = state.encode()?;
+        let state_hash = tentative_state_digest(&state_bytes);
+        self.store_sidecar(SidecarKind::Payload, payload_hash, payload)?;
+        self.store_sidecar(SidecarKind::TentativeState, state_hash, &state_bytes)?;
         let mut candidate = self.snapshot.clone();
-        candidate.finality.admit(job)?;
+        candidate.finality.admit(job.clone())?;
+        if candidate
+            .tentative_states
+            .insert(job.job_id, state_hash)
+            .is_some()
+        {
+            return Err(RepositoryError::Corruption(
+                "proof job already has tentative state".into(),
+            ));
+        }
         self.commit(candidate)
     }
 
-    pub fn admit_typed(&mut self, job: ProofJob, payload: &ProvingPayload) -> Result<()> {
+    pub fn admit_typed<R: DeploymentRegistry>(
+        &mut self,
+        job: ProofJob,
+        payload: &ProvingPayload,
+        state: &TentativeStateArtifact,
+        registry: &R,
+    ) -> Result<()> {
+        authenticated_deployment(registry, payload)?;
         payload.validate_job(&job)?;
         if payload.relation.confirmed_operation().is_some() {
             return Err(RepositoryError::Corruption(
@@ -500,19 +875,22 @@ impl Repository {
             ));
         }
         let bytes = payload.encode()?;
-        self.admit(job, &bytes)
+        self.admit(job, &bytes, state)
     }
 
     /// Admit a terminal or otherwise destructive relation only from an exact,
     /// fully drained Aleo-confirmed head. Admission itself opens the next
     /// bounded job, so the barrier must be checked before mutating finality.
-    pub fn admit_confirmed_typed(
+    pub fn admit_confirmed_typed<R: DeploymentRegistry>(
         &mut self,
         job: ProofJob,
         payload: &ProvingPayload,
+        state: &TentativeStateArtifact,
+        registry: &R,
         observed_head: AleoTableHead,
         observed_finalized_height: u32,
     ) -> Result<()> {
+        authenticated_deployment(registry, payload)?;
         payload.validate_job(&job)?;
         let operation = payload.relation.confirmed_operation().ok_or_else(|| {
             RepositoryError::Corruption(
@@ -531,10 +909,16 @@ impl Repository {
             ));
         }
         let bytes = payload.encode()?;
-        self.admit(job, &bytes)
+        self.admit(job, &bytes, state)
     }
 
-    pub fn claim_for_proving(&mut self, job_id: Digest, now: u64) -> Result<Vec<u8>> {
+    pub fn claim_for_proving(
+        &mut self,
+        job_id: Digest,
+        token: Digest,
+        now: u64,
+        lease_seconds: u64,
+    ) -> Result<(Vec<u8>, ProvingLease)> {
         let digest = self
             .snapshot
             .finality
@@ -543,12 +927,20 @@ impl Repository {
             .proving_payload_digest;
         let payload = self.load_checked(SidecarKind::Payload, digest, MAX_PAYLOAD_BYTES)?;
         let mut candidate = self.snapshot.clone();
-        candidate.finality.claim_for_proving(job_id, now)?;
+        let lease = candidate
+            .finality
+            .claim_for_proving(job_id, token, now, lease_seconds)?;
         self.commit(candidate)?;
-        Ok(payload)
+        Ok((payload, lease))
     }
 
-    pub fn claim_typed_for_proving(&mut self, job_id: Digest, now: u64) -> Result<ProvingPayload> {
+    pub fn claim_typed_for_proving(
+        &mut self,
+        job_id: Digest,
+        token: Digest,
+        now: u64,
+        lease_seconds: u64,
+    ) -> Result<ClaimedProvingPayload> {
         let job = self
             .snapshot
             .finality
@@ -563,9 +955,11 @@ impl Repository {
         let payload = ProvingPayload::decode(&bytes)?;
         payload.validate_job(&job)?;
         let mut candidate = self.snapshot.clone();
-        candidate.finality.claim_for_proving(job_id, now)?;
+        let lease = candidate
+            .finality
+            .claim_for_proving(job_id, token, now, lease_seconds)?;
         self.commit(candidate)?;
-        Ok(payload)
+        Ok(ClaimedProvingPayload { payload, lease })
     }
 
     pub fn claim_for_worker(
@@ -573,7 +967,7 @@ impl Repository {
         binding: WorkerBinding,
         job_id: Digest,
         now: u64,
-    ) -> Result<ProvingPayload> {
+    ) -> Result<ClaimedProvingPayload> {
         let job = self
             .snapshot
             .finality
@@ -593,9 +987,15 @@ impl Repository {
             ));
         }
         let mut candidate = self.snapshot.clone();
-        candidate.finality.claim_for_proving(job_id, now)?;
+        let token = proving_fence_token(job_id, job.attempts + 1, now, binding);
+        let lease = candidate.finality.claim_for_proving(
+            job_id,
+            token,
+            now,
+            DEFAULT_PROVING_LEASE_SECONDS,
+        )?;
         self.commit(candidate)?;
-        Ok(payload)
+        Ok(ClaimedProvingPayload { payload, lease })
     }
 
     pub fn next_typed_for_worker(
@@ -671,12 +1071,20 @@ impl Repository {
         self.load_checked(SidecarKind::Proof, digest, MAX_PROOF_BYTES)
     }
 
-    pub fn record_proved(&mut self, job_id: Digest, proof: &[u8], now: u64) -> Result<Digest> {
+    pub fn record_proved(
+        &mut self,
+        job_id: Digest,
+        fence: &ProvingFence,
+        proof: &[u8],
+        now: u64,
+    ) -> Result<Digest> {
         validate_len(proof, MAX_PROOF_BYTES, "Varuna proof")?;
         let digest = proof_digest(proof);
         self.store_sidecar(SidecarKind::Proof, digest, proof)?;
         let mut candidate = self.snapshot.clone();
-        candidate.finality.record_proved(job_id, digest, now)?;
+        candidate
+            .finality
+            .record_proved(job_id, fence, digest, now)?;
         self.commit(candidate)?;
         Ok(digest)
     }
@@ -814,6 +1222,7 @@ impl Repository {
     pub fn record_retryable_failure(
         &mut self,
         job_id: Digest,
+        fence: &ProvingFence,
         error: String,
         now: u64,
     ) -> Result<()> {
@@ -825,13 +1234,14 @@ impl Repository {
         let mut candidate = self.snapshot.clone();
         candidate
             .finality
-            .record_retryable_failure(job_id, error, now)?;
+            .record_retryable_failure(job_id, fence, error, now)?;
         self.commit(candidate)
     }
 
     pub fn record_permanent_failure(
         &mut self,
         job_id: Digest,
+        fence: &ProvingFence,
         error: String,
         now: u64,
     ) -> Result<()> {
@@ -843,7 +1253,7 @@ impl Repository {
         let mut candidate = self.snapshot.clone();
         candidate
             .finality
-            .record_permanent_failure(job_id, error, now)?;
+            .record_permanent_failure(job_id, fence, error, now)?;
         self.commit(candidate)
     }
 
@@ -898,6 +1308,7 @@ enum SidecarKind {
     Payload,
     Proof,
     Transaction,
+    TentativeState,
 }
 
 impl SidecarKind {
@@ -906,6 +1317,7 @@ impl SidecarKind {
             Self::Payload => "payloads",
             Self::Proof => "proofs",
             Self::Transaction => "transactions",
+            Self::TentativeState => "tentative-states",
         }
     }
 
@@ -914,6 +1326,7 @@ impl SidecarKind {
             Self::Payload => payload_digest(bytes),
             Self::Proof => proof_digest(bytes),
             Self::Transaction => transaction_digest(bytes),
+            Self::TentativeState => tentative_state_digest(bytes),
         }
     }
 }
@@ -927,6 +1340,21 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> Digest {
     output[..32].try_into().expect("Blake2b output is 64 bytes")
 }
 
+fn proving_fence_token(job_id: Digest, attempt: u32, now: u64, binding: WorkerBinding) -> Digest {
+    let mut bytes = Vec::with_capacity(32 * 5 + 24);
+    bytes.extend_from_slice(&job_id);
+    bytes.extend_from_slice(&attempt.to_le_bytes());
+    bytes.extend_from_slice(&now.to_le_bytes());
+    bytes.extend_from_slice(&(binding.relation as u32).to_le_bytes());
+    bytes.extend_from_slice(&binding.parent_circuit_id);
+    bytes.extend_from_slice(&binding.parent_manifest_digest);
+    if let Some((circuit, manifest)) = binding.overlay {
+        bytes.extend_from_slice(&circuit);
+        bytes.extend_from_slice(&manifest);
+    }
+    domain_digest(b"zgame.aleo.proving-fence.v1", &bytes)
+}
+
 pub fn payload_digest(bytes: &[u8]) -> Digest {
     domain_digest(b"zgame.aleo.async.payload.v1", bytes)
 }
@@ -937,6 +1365,10 @@ pub fn proof_digest(bytes: &[u8]) -> Digest {
 
 pub fn transaction_digest(bytes: &[u8]) -> Digest {
     domain_digest(b"zgame.aleo.async.transaction.v1", bytes)
+}
+
+pub fn tentative_state_digest(bytes: &[u8]) -> Digest {
+    domain_digest(b"zgame.aleo.async.tentative-state.v1", bytes)
 }
 
 fn validate_len(bytes: &[u8], max: usize, name: &str) -> Result<()> {
@@ -984,6 +1416,35 @@ mod tests {
 
     fn d(value: u8) -> Digest {
         [value; 32]
+    }
+
+    #[derive(Debug, Clone)]
+    struct TestRegistry(AuthenticatedRelationDeployment);
+
+    impl DeploymentRegistry for TestRegistry {
+        fn relation(
+            &self,
+            relation: RelationKind,
+        ) -> std::result::Result<AuthenticatedRelationDeployment, String> {
+            if self.0.relation != relation {
+                return Err("unknown test relation".into());
+            }
+            Ok(self.0.clone())
+        }
+    }
+
+    fn registry(payload: &ProvingPayload) -> TestRegistry {
+        TestRegistry(AuthenticatedRelationDeployment {
+            relation: payload.relation,
+            parent: payload.parent.clone(),
+            overlay: payload.overlay.clone(),
+            leo_program: "zgame_poker_betting_v1.aleo".into(),
+            leo_function: "test_relation".into(),
+            effect_kind: payload.relation.effect_kind(),
+            authority_policy: payload.relation.authority_policy(),
+            finality_policy: payload.relation.finality_policy(),
+            artifact_digest: d(90),
+        })
     }
 
     fn logical(seq: u32, value: u8) -> LogicalHead {
@@ -1037,6 +1498,7 @@ mod tests {
             },
             status: ProofStatus::Accepted,
             attempts: 0,
+            proving_lease: None,
             accepted_at: 100,
             updated_at: 100,
             proof_digest: None,
@@ -1054,24 +1516,37 @@ mod tests {
         manifest_digest: Digest,
         overlay: Option<(Digest, Digest)>,
     ) -> ProvingPayload {
+        let parent = RelationBinding {
+            circuit_id,
+            manifest_digest,
+            public_input_count: relation.parent_public_input_count(),
+        };
+        let overlay = overlay.map(|(circuit_id, manifest_digest)| RelationBinding {
+            circuit_id,
+            manifest_digest,
+            public_input_count: relation.overlay_public_input_count().unwrap(),
+        });
         ProvingPayload::new(
             relation,
-            RelationBinding {
-                circuit_id,
-                manifest_digest,
-                public_input_count: relation.parent_public_input_count(),
-            },
-            overlay.map(|(circuit_id, manifest_digest)| RelationBinding {
-                circuit_id,
-                manifest_digest,
-                public_input_count: relation.overlay_public_input_count().unwrap(),
-            }),
+            parent.clone(),
+            overlay.clone(),
+            statement(&parent),
+            overlay.as_ref().map(statement),
             pre,
             post,
             1,
             b"aleo-varuna witness codec".to_vec(),
         )
         .unwrap()
+    }
+
+    fn statement(binding: &RelationBinding) -> LeoPublicStatement {
+        let mut fields = vec![[0; 32]; usize::from(binding.public_input_count) + 1];
+        fields[0] = one_field_digest();
+        fields[1] = one_field_digest();
+        fields[2] = binding.circuit_id;
+        fields[3] = binding.manifest_digest;
+        LeoPublicStatement { fields }
     }
 
     fn temp_root(name: &str) -> PathBuf {
@@ -1083,6 +1558,10 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    fn tentative_state(head: LogicalHead) -> TentativeStateArtifact {
+        TentativeStateArtifact::new(1, head, b"aleo-native tentative poker state".to_vec()).unwrap()
     }
 
     #[test]
@@ -1097,17 +1576,21 @@ mod tests {
 
         let mut repository = Repository::open(&root).unwrap();
         repository.register_table(h0).unwrap();
-        repository.admit(transition, payload).unwrap();
-        assert_eq!(repository.claim_for_proving(d(1), 101).unwrap(), payload);
+        let state = tentative_state(transition.post_head);
+        repository.admit(transition, payload, &state).unwrap();
+        assert_eq!(repository.tentative_state(d(1)).unwrap(), state);
+        let (_, first_lease) = repository.claim_for_proving(d(1), d(71), 101, 30).unwrap();
         drop(repository);
 
         let mut repository = Repository::open(&root).unwrap();
         assert_eq!(
             repository.finality().job(d(1)).unwrap().status,
-            ProofStatus::Accepted
+            ProofStatus::Proving
         );
-        repository.claim_for_proving(d(1), 102).unwrap();
-        repository.record_proved(d(1), proof, 103).unwrap();
+        assert_eq!(repository.tentative_state(d(1)).unwrap(), state);
+        repository
+            .record_proved(d(1), &first_lease.fence, proof, 103)
+            .unwrap();
         let transaction_hash = repository
             .prepare_submission(d(1), "at1transition21".into(), transaction, 104)
             .unwrap();
@@ -1140,6 +1623,49 @@ mod tests {
     }
 
     #[test]
+    fn repository_reclaims_expired_lease_and_rejects_stale_artifact() {
+        let root = temp_root("lease_fence");
+        let payload = b"fenced proving payload";
+        let h0 = confirmed(20, 2, 90);
+        let transition = job(1, h0.logical, logical(21, 6), payload);
+        let mut repository = Repository::open(&root).unwrap();
+        repository.register_table(h0).unwrap();
+        let state = tentative_state(transition.post_head);
+        repository.admit(transition, payload, &state).unwrap();
+        let (_, first) = repository.claim_for_proving(d(1), d(71), 100, 10).unwrap();
+        drop(repository);
+
+        let mut repository = Repository::open(&root).unwrap();
+        assert_eq!(repository.expire_proving_leases(110).unwrap(), vec![d(1)]);
+        let (_, second) = repository.claim_for_proving(d(1), d(72), 111, 10).unwrap();
+        assert!(
+            repository
+                .record_proved(d(1), &first.fence, b"stale proof", 112)
+                .is_err()
+        );
+        repository
+            .record_proved(d(1), &second.fence, b"current proof", 112)
+            .unwrap();
+        assert_eq!(repository.proved_artifact(d(1)).unwrap(), b"current proof");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn admission_rejects_tentative_state_for_a_different_head_atomically() {
+        let root = temp_root("state_head");
+        let payload = b"state-bound proving payload";
+        let h0 = confirmed(20, 2, 90);
+        let transition = job(1, h0.logical, logical(21, 6), payload);
+        let wrong = tentative_state(logical(22, 10));
+        let mut repository = Repository::open(&root).unwrap();
+        repository.register_table(h0).unwrap();
+        assert!(repository.admit(transition, payload, &wrong).is_err());
+        assert!(repository.finality().job(d(1)).is_none());
+        assert!(repository.tentative_state(d(1)).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn digest_domains_are_distinct() {
         let bytes = b"same bytes";
         assert_ne!(payload_digest(bytes), proof_digest(bytes));
@@ -1156,7 +1682,7 @@ mod tests {
         let parent_circuit = d(21);
         let parent_manifest = d(31);
         let overlay_circuit = d(51);
-        let overlay_manifest = d(61);
+        let overlay_manifest = parent_manifest;
         let payload = typed_payload(
             RelationKind::CheckRoundAdvance,
             pre,
@@ -1172,7 +1698,10 @@ mod tests {
 
         let mut repository = Repository::open(&root).unwrap();
         repository.register_table(h0).unwrap();
-        repository.admit_typed(transition, &payload).unwrap();
+        let state = tentative_state(transition.post_head);
+        repository
+            .admit_typed(transition, &payload, &state, &registry(&payload))
+            .unwrap();
         assert_eq!(
             repository.next_typed_for_worker(
                 RelationKind::CheckRoundAdvance,
@@ -1186,7 +1715,10 @@ mod tests {
             Some(d(1))
         );
         assert_eq!(
-            repository.claim_typed_for_proving(d(1), 102).unwrap(),
+            repository
+                .claim_typed_for_proving(d(1), d(71), 102, 30)
+                .unwrap()
+                .payload,
             payload
         );
 
@@ -1197,13 +1729,16 @@ mod tests {
     fn typed_payload_rejects_wrong_abi_and_parent_child_shape() {
         let pre = logical(20, 2);
         let post = logical(21, 6);
+        let bad_binding = RelationBinding {
+            circuit_id: d(21),
+            manifest_digest: d(31),
+            public_input_count: 25,
+        };
         let bad_count = ProvingPayload::new(
             RelationKind::CheckContinue,
-            RelationBinding {
-                circuit_id: d(21),
-                manifest_digest: d(31),
-                public_input_count: 25,
-            },
+            bad_binding.clone(),
+            None,
+            statement(&bad_binding),
             None,
             pre,
             post,
@@ -1214,11 +1749,9 @@ mod tests {
 
         let missing_child = ProvingPayload::new(
             RelationKind::CheckRoundAdvance,
-            RelationBinding {
-                circuit_id: d(21),
-                manifest_digest: d(31),
-                public_input_count: 25,
-            },
+            bad_binding.clone(),
+            None,
+            statement(&bad_binding),
             None,
             pre,
             post,
@@ -1226,6 +1759,28 @@ mod tests {
             vec![1],
         );
         assert!(missing_child.is_err());
+
+        let good = RelationBinding {
+            circuit_id: d(21),
+            manifest_digest: d(31),
+            public_input_count: RelationKind::CheckContinue.parent_public_input_count(),
+        };
+        let mut wrong_statement = statement(&good);
+        wrong_statement.fields[2] = d(99);
+        assert!(
+            ProvingPayload::new(
+                RelationKind::CheckContinue,
+                good,
+                None,
+                wrong_statement,
+                None,
+                pre,
+                post,
+                1,
+                vec![1],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1248,7 +1803,12 @@ mod tests {
         repository.register_table(h0).unwrap();
         assert!(
             repository
-                .admit_typed(job(1, pre, post, &bytes), &payload)
+                .admit_typed(
+                    job(1, pre, post, &bytes),
+                    &payload,
+                    &tentative_state(post),
+                    &registry(&payload),
+                )
                 .is_err()
         );
 
@@ -1256,11 +1816,25 @@ mod tests {
         wrong.deadline_height += 1;
         assert!(
             repository
-                .admit_confirmed_typed(job(1, pre, post, &bytes), &payload, wrong, 101)
+                .admit_confirmed_typed(
+                    job(1, pre, post, &bytes),
+                    &payload,
+                    &tentative_state(post),
+                    &registry(&payload),
+                    wrong,
+                    101,
+                )
                 .is_err()
         );
         repository
-            .admit_confirmed_typed(job(1, pre, post, &bytes), &payload, h0, 101)
+            .admit_confirmed_typed(
+                job(1, pre, post, &bytes),
+                &payload,
+                &tentative_state(post),
+                &registry(&payload),
+                h0,
+                101,
+            )
             .unwrap();
         assert_eq!(
             repository
@@ -1294,11 +1868,25 @@ mod tests {
         repository.register_table(h0).unwrap();
         assert!(
             repository
-                .admit_confirmed_typed(job(1, pre, post, &bytes), &payload, h0, 100)
+                .admit_confirmed_typed(
+                    job(1, pre, post, &bytes),
+                    &payload,
+                    &tentative_state(post),
+                    &registry(&payload),
+                    h0,
+                    100,
+                )
                 .is_err()
         );
         repository
-            .admit_confirmed_typed(job(1, pre, post, &bytes), &payload, h0, 101)
+            .admit_confirmed_typed(
+                job(1, pre, post, &bytes),
+                &payload,
+                &tentative_state(post),
+                &registry(&payload),
+                h0,
+                101,
+            )
             .unwrap();
 
         let _ = fs::remove_dir_all(root);
@@ -1320,11 +1908,23 @@ mod tests {
         repository.register_table(h0).unwrap();
         assert!(
             repository
-                .admit_typed(transition.clone(), &payload)
+                .admit_typed(
+                    transition.clone(),
+                    &payload,
+                    &tentative_state(transition.post_head),
+                    &registry(&payload),
+                )
                 .is_err()
         );
         repository
-            .admit_confirmed_typed(transition, &payload, h0, 101)
+            .admit_confirmed_typed(
+                transition.clone(),
+                &payload,
+                &tentative_state(transition.post_head),
+                &registry(&payload),
+                h0,
+                101,
+            )
             .unwrap();
 
         let _ = fs::remove_dir_all(root);
@@ -1350,12 +1950,137 @@ mod tests {
         repository.register_table(h0).unwrap();
         assert!(
             repository
-                .admit_typed(transition.clone(), &payload)
+                .admit_typed(
+                    transition.clone(),
+                    &payload,
+                    &tentative_state(transition.post_head),
+                    &registry(&payload),
+                )
                 .is_err()
         );
         repository
-            .admit_confirmed_typed(transition, &payload, h0, 101)
+            .admit_confirmed_typed(
+                transition.clone(),
+                &payload,
+                &tentative_state(transition.post_head),
+                &registry(&payload),
+                h0,
+                101,
+            )
             .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn showdown_ready_is_bounded_async_and_terminal_must_wait_for_it() {
+        let root = temp_root("showdown_ready");
+        let h0 = confirmed(20, 2, 90);
+        let pre = h0.logical;
+        let ready_post = logical(21, 6);
+        let ready_payload = typed_payload(
+            RelationKind::ShowdownReady,
+            pre,
+            ready_post,
+            d(21),
+            d(31),
+            None,
+        );
+        let ready_bytes = ready_payload.encode().unwrap();
+        let ready_job = job(1, pre, ready_post, &ready_bytes);
+        let terminal_post = logical(22, 7);
+        let terminal_payload = typed_payload(
+            RelationKind::ShowdownTerminal,
+            ready_post,
+            terminal_post,
+            d(22),
+            d(32),
+            None,
+        );
+        let terminal_bytes = terminal_payload.encode().unwrap();
+        let terminal_job = job(2, ready_post, terminal_post, &terminal_bytes);
+        let mut repository = Repository::open(&root).unwrap();
+        repository.register_table(h0).unwrap();
+        let ready_state = tentative_state(ready_job.post_head);
+        repository
+            .admit_typed(
+                ready_job,
+                &ready_payload,
+                &ready_state,
+                &registry(&ready_payload),
+            )
+            .unwrap();
+        assert!(
+            repository
+                .admit_confirmed_typed(
+                    terminal_job,
+                    &terminal_payload,
+                    &tentative_state(terminal_post),
+                    &registry(&terminal_payload),
+                    h0,
+                    101,
+                )
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rit_ready_is_bounded_async_and_rit_terminal_is_confirmed_only() {
+        let root = temp_root("showdown_ready_rit");
+        let h0 = confirmed(20, 2, 90);
+        let pre = h0.logical;
+        let ready_post = logical(21, 6);
+        let ready_payload = typed_payload(
+            RelationKind::ShowdownReadyRit,
+            pre,
+            ready_post,
+            d(21),
+            d(31),
+            None,
+        );
+        let ready_bytes = ready_payload.encode().unwrap();
+        let ready_job = job(1, pre, ready_post, &ready_bytes);
+        let terminal_post = logical(22, 7);
+        let terminal_payload = typed_payload(
+            RelationKind::ShowdownTerminalRit,
+            ready_post,
+            terminal_post,
+            d(22),
+            d(32),
+            None,
+        );
+        let terminal_bytes = terminal_payload.encode().unwrap();
+        let terminal_job = job(2, ready_post, terminal_post, &terminal_bytes);
+        let mut repository = Repository::open(&root).unwrap();
+        repository.register_table(h0).unwrap();
+        repository
+            .admit_typed(
+                ready_job,
+                &ready_payload,
+                &tentative_state(ready_post),
+                &registry(&ready_payload),
+            )
+            .unwrap();
+        assert!(
+            repository
+                .admit_confirmed_typed(
+                    terminal_job,
+                    &terminal_payload,
+                    &tentative_state(terminal_post),
+                    &registry(&terminal_payload),
+                    h0,
+                    101,
+                )
+                .is_err()
+        );
+        assert_eq!(
+            RelationKind::ShowdownReadyRit.finality_policy(),
+            FinalityPolicy::BoundedAsync
+        );
+        assert_eq!(
+            RelationKind::ShowdownTerminalRit.finality_policy(),
+            FinalityPolicy::ConfirmedOnly(ConfirmedOperation::TerminalSettlement)
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1451,18 +2176,23 @@ mod tests {
 
         let mut repository = Repository::open(&root).unwrap();
         repository.register_table(h0).unwrap();
-        repository.admit_typed(transition, &payload).unwrap();
+        let state = tentative_state(transition.post_head);
+        repository
+            .admit_typed(transition, &payload, &state, &registry(&payload))
+            .unwrap();
         let mut prover = FakeProver {
             binding,
             proof: b"typed varuna proof".to_vec(),
         };
         assert_eq!(
-            repository.run_prover_once(&mut prover, 101, 1, 30).unwrap(),
+            repository
+                .run_prover_once(&mut prover, &registry(&payload), 101, 1, 30)
+                .unwrap(),
             Some(d(1))
         );
         assert_eq!(
             repository
-                .prepare_next_submission(d(1), &mut FakeBuilder, 102)
+                .prepare_next_submission(d(1), &mut FakeBuilder, &registry(&payload), 102)
                 .unwrap(),
             Some(d(1))
         );

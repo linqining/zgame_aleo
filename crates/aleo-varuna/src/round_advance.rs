@@ -356,12 +356,22 @@ fn derive_round(
     } else {
         pre.shared_prefix_len
     };
+    let reveal_cards = if pre.street == 2 { 3 } else { 1 };
+    let post_community = pre
+        .community_cards_count
+        .checked_add(reveal_cards)
+        .ok_or("primary board card count overflow")?;
     let post_second = if activate_rit {
         pre.community_cards_count
-    } else {
+            .checked_add(reveal_cards)
+            .ok_or("second board card count overflow")?
+    } else if pre.runout_count == 2 {
         pre.second_board_cards_count
+            .checked_add(reveal_cards)
+            .ok_or("second board card count overflow")?
+    } else {
+        0
     };
-    let reveal_cards = if pre.street == 2 { 3 } else { 1 };
     let post_cards = pre_cards
         .checked_add(reveal_cards * post_runout)
         .ok_or("post cards_dealt overflow")?;
@@ -377,6 +387,7 @@ fn derive_round(
     post.min_raise = 0;
     post.pot = post.pot.checked_add(collected).ok_or("pot overflow")?;
     post.reveal_phase = post_street;
+    post.community_cards_count = post_community;
     post.cards_dealt = post_cards;
     post.runout_count = post_runout;
     post.shared_prefix_len = post_shared;
@@ -804,11 +815,6 @@ fn emit_round_constraints(witness: &RoundAdvanceWitness) -> CircuitRound {
         &pre.community_cards_count,
         &pre.shared_prefix_len,
     );
-    let post_second = U8::ternary(
-        &activate_rit,
-        &pre.community_cards_count,
-        &pre.second_board_cards_count,
-    );
     let pre_two = CircuitField::from_boolean(&pre.runout_count.is_equal(&u8_constant(2)));
     let expected_pre_cards = mask_count(&pre.dealt_mask) * constant(2)
         + pre.community_cards_count.to_field()
@@ -817,6 +823,18 @@ fn emit_round_constraints(witness: &RoundAdvanceWitness) -> CircuitRound {
     let reveal_cards = CircuitField::from_boolean(&street2) * constant(3)
         + CircuitField::from_boolean(&street3)
         + CircuitField::from_boolean(&street4);
+    let reveal_cards_u8 = U8::<E>::from_field(reveal_cards.clone());
+    let post_community = pre.community_cards_count.add_checked(&reveal_cards_u8);
+    let existing_rit = pre.runout_count.is_equal(&u8_constant(2));
+    let post_second = U8::ternary(
+        &activate_rit,
+        &pre.community_cards_count.add_checked(&reveal_cards_u8),
+        &U8::ternary(
+            &existing_rit,
+            &pre.second_board_cards_count.add_checked(&reveal_cards_u8),
+            &U8::zero(),
+        ),
+    );
     let post_cards =
         U8::<E>::from_field(pre.cards_dealt.to_field() + reveal_cards * post_runout.to_field());
     let mut post_acted_bits = pre.acted_mask.to_bits_le();
@@ -844,7 +862,7 @@ fn emit_round_constraints(witness: &RoundAdvanceWitness) -> CircuitRound {
         pot: pre.pot.add_checked(&collected),
         chip_pool: pre.chip_pool.clone(),
         reveal_phase: post_street,
-        community_cards_count: pre.community_cards_count.clone(),
+        community_cards_count: post_community,
         cards_dealt: post_cards,
         runout_count: post_runout,
         shared_prefix_len: post_shared,
@@ -1370,9 +1388,11 @@ mod tests {
         pre.min_raise = 0;
         pre.pot += 60;
         pre.reveal_phase = 3;
+        pre.community_cards_count = 3;
         if activate_rit {
             pre.cards_dealt = 12;
             pre.runout_count = 2;
+            pre.second_board_cards_count = 3;
         } else {
             pre.cards_dealt = 9;
         }
@@ -1428,8 +1448,11 @@ mod tests {
                 min_raise: 20,
                 pot: 100,
                 reveal_phase: 0,
+                community_cards_count: 0,
                 cards_dealt: 6,
                 runout_count: 1,
+                shared_prefix_len: 0,
+                second_board_cards_count: 0,
                 ..post
             },
             seats,

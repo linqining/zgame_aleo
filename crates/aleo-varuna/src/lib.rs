@@ -8,6 +8,7 @@ pub mod betting_timeout_continue;
 pub mod betting_timeout_terminal;
 pub mod call_continue;
 pub mod check_continue;
+pub mod deck;
 pub mod fold_continue;
 pub mod fold_uncontested_terminal;
 pub mod incremental_state;
@@ -15,6 +16,7 @@ pub mod next_hand;
 pub mod raise_continue;
 pub mod round_advance;
 pub mod showdown;
+pub mod showdown_ready;
 pub mod transition;
 
 pub use bet_continue::{
@@ -43,6 +45,9 @@ pub use check_continue::{
     CHECK_CONTINUE_PUBLIC_INPUT_COUNT, CheckContinuePublicInputs, CheckContinueWitness,
     check_continue_circuit_id, derive_check_continue_public_inputs,
     evaluate_check_continue_assignment, validate_check_continue_native,
+};
+pub use deck::{
+    DECK_OPENING_DOMAIN, DECK_SIZE, deck_opening_root_native, validate_deck_permutation,
 };
 pub use fold_continue::{
     FOLD_CONTINUE_PUBLIC_INPUT_COUNT, FoldContinuePublicInputs, FoldContinueWitness,
@@ -82,10 +87,22 @@ pub use round_advance::{
 };
 pub use showdown::{
     NO_CARD, SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT, ShowdownReadyOpening,
-    ShowdownTerminalPublicInputs, ShowdownTerminalWitness, complete_showdown_terminal_witness,
-    derive_showdown_terminal_public_inputs, evaluate_seven_cards,
-    evaluate_showdown_terminal_assignment, showdown_terminal_circuit_id,
-    validate_showdown_terminal_native,
+    ShowdownTerminalPublicInputs, ShowdownTerminalRitPublicInputs, ShowdownTerminalRitWitness,
+    ShowdownTerminalWitness, complete_showdown_terminal_rit_witness,
+    complete_showdown_terminal_witness, derive_showdown_terminal_public_inputs,
+    derive_showdown_terminal_rit_public_inputs, evaluate_seven_cards,
+    evaluate_showdown_terminal_assignment, evaluate_showdown_terminal_rit_assignment,
+    showdown_terminal_circuit_id, showdown_terminal_rit_circuit_id,
+    validate_showdown_terminal_native, validate_showdown_terminal_rit_native,
+};
+pub use showdown_ready::{
+    SHOWDOWN_READY_PUBLIC_INPUT_COUNT, ShowdownReadyPublicInputs, ShowdownReadyRitPublicInputs,
+    ShowdownReadyRitWitness, ShowdownReadyWitness, complete_showdown_ready_rit_witness,
+    complete_showdown_ready_witness, derive_showdown_ready_public_inputs,
+    derive_showdown_ready_rit_public_inputs, evaluate_showdown_ready_assignment,
+    evaluate_showdown_ready_rit_assignment, showdown_ready_circuit_id,
+    showdown_ready_rit_circuit_id, validate_showdown_ready_native,
+    validate_showdown_ready_rit_native,
 };
 pub use transition::{
     ASYNC_TRANSITION_DOMAIN, AsyncTransition, CircuitAsyncTransition, NativeField,

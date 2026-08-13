@@ -5,6 +5,9 @@ use snarkvm_console::{
 };
 
 use crate::{
+    deck::{
+        DECK_SIZE, constrain_deck_opening_root, deck_opening_root_native, inject_and_constrain_deck,
+    },
     fold_uncontested_terminal::TERMINAL_CLOSED_OVERLAY_DOMAIN,
     incremental_state::{
         BettingGlobal, BettingLifecycle, BettingRules, CircuitBettingGlobal, CircuitField,
@@ -24,7 +27,7 @@ use crate::{
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const NEXT_HAND_PUBLIC_INPUT_COUNT: usize = 28;
 pub const NEXT_HAND_CIRCUIT_ID_DOMAIN: &str =
-    "zgame.aleo.poker.relation.next-hand.incremental.confirmed.v1";
+    "zgame.aleo.poker.relation.next-hand.incremental.confirmed.v2";
 pub const NEXT_HAND_TRANSITION_DOMAIN: &str =
     "zgame.aleo.poker.transition.next-hand.incremental.confirmed.v1";
 pub const NEXT_HAND_NULLIFIER_DOMAIN: &str =
@@ -102,6 +105,7 @@ pub struct NextHandWitness {
     pub rules: BettingRules,
     pub overlay_opening_root: NativeField,
     pub deck_lineage_root: NativeField,
+    pub deck: [u8; DECK_SIZE],
     pub transition: NextHandTransition,
 }
 
@@ -312,6 +316,18 @@ fn derive_post(witness: &NextHandWitness) -> Result<DerivedNextHand, String> {
     if participants.count_ones() < 2 || stack_sum != pre.chip_pool {
         return Err("next-hand participants or chip pool are invalid".into());
     }
+    let post_hand_id = pre.hand_id.checked_add(1).ok_or("hand ID overflow")?;
+    if witness.overlay_opening_root
+        != deck_opening_root_native(
+            pre.table_id,
+            post_hand_id,
+            participants,
+            witness.deck_lineage_root,
+            &witness.deck,
+        )?
+    {
+        return Err("next-hand opening root does not commit the complete deck".into());
+    }
 
     let button = next_set(participants, pre.seat_capacity, pre.button)?;
     let small_blind_seat = if participants.count_ones() == 2 {
@@ -355,7 +371,6 @@ fn derive_post(witness: &NextHandWitness) -> Result<DerivedNextHand, String> {
         return Err("next-hand all-in start requires a separate relation".into());
     }
     let first_turn = next_set(active_mask, pre.seat_capacity, big_blind_seat)?;
-    let post_hand_id = pre.hand_id.checked_add(1).ok_or("hand ID overflow")?;
     let aux = MainnetV0::hash_psd8(&[
         ConsoleField::new_domain_separator(NEXT_HAND_AUX_DOMAIN),
         pre.table_id,
@@ -821,6 +836,15 @@ fn emit_constraints(public: &[CircuitField], witness: &NextHandWitness) {
     assert_eq(public[PI_POST_SEQ].clone(), CircuitField::zero());
     let opening = public[PI_OPENING].clone();
     let lineage = public[PI_LINEAGE].clone();
+    let deck = inject_and_constrain_deck(&witness.deck);
+    constrain_deck_opening_root(
+        opening.clone(),
+        pre.table_id.clone(),
+        post_hand.to_field(),
+        pre.occupied_mask.to_field(),
+        lineage.clone(),
+        &deck,
+    );
     let aux = E::hash_psd8(&[
         domain(NEXT_HAND_AUX_DOMAIN),
         pre.table_id.clone(),
@@ -1048,8 +1072,9 @@ mod tests {
             pre_seats: seats,
             pre_lifecycle: lifecycle,
             rules,
-            overlay_opening_root: NativeField::from_u64(2_005),
             deck_lineage_root: NativeField::from_u64(2_006),
+            deck: std::array::from_fn(|index| index as u8),
+            overlay_opening_root: NativeField::from_u64(1),
             transition: NextHandTransition {
                 table_id: table,
                 pre_hand_id: 7,
@@ -1067,6 +1092,9 @@ mod tests {
                 manifest_digest: manifest,
             },
         };
+        witness.overlay_opening_root =
+            deck_opening_root_native(table, 8, 0b111, witness.deck_lineage_root, &witness.deck)
+                .unwrap();
         let derived = derive_post(&witness).unwrap();
         let pre_state = compose_state_root_native(
             hash_terminal_global_native(&pre).unwrap(),
@@ -1134,6 +1162,9 @@ mod tests {
         let mut bad_lineage = witness.clone();
         bad_lineage.deck_lineage_root += NativeField::from_u64(1);
         assert!(validate_next_hand_native(&public, &bad_lineage).is_err());
+        let mut bad_deck = witness.clone();
+        bad_deck.deck.swap(0, 1);
+        assert!(validate_next_hand_native(&public, &bad_deck).is_err());
         let mut bad_terminal = witness;
         bad_terminal.pre_seats[1].stack += 1;
         assert!(validate_next_hand_native(&public, &bad_terminal).is_err());

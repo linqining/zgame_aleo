@@ -36,7 +36,13 @@ fn state_kernel_parses_and_owns_exact_aleo_finality() {
         "gt block.height r7.deadline_height into r9;",
         "mapping terminal_settlement:",
         "mapping terminal_custody:",
+        "mapping showdown_terminal_receipt:",
         "assert.eq r6.effect_kind 3u8;",
+        "function commit_showdown_ready_v1:",
+        "assert.eq r6.effect_kind 5u8;",
+        "assert.eq r21.overlay_status 2u8;",
+        "assert.eq r21.overlay_action r1.pre_action_index;",
+        "assert.eq r23 r1.post_action_index;",
         "assert.eq r20.overlay_root r0.pre_overlay_root;",
         "cast r0.table_id r0.hand_id into r25 as terminal_key_v1;",
         "hash.psd2 r25 into r26 as field;",
@@ -112,7 +118,7 @@ fn call_continue_verifier_parses_and_forwards_exact_effect() {
     Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
     for required in [
         "mapping call_continue_vk:",
-        "async initialize_betting_v1 r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 self.caller into r12;",
+        "async initialize_betting_v1 r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 self.caller into r15;",
         "set r1 into call_continue_vk[0u8];",
         "function apply_call_continue_v1:",
         "input r0 as [field; 23u32].private;",
@@ -128,6 +134,55 @@ fn call_continue_verifier_parses_and_forwards_exact_effect() {
         assert!(
             source.contains(required),
             "missing call verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn showdown_ready_rit_verifier_is_independently_keyed() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping showdown_ready_rit_vk:",
+        "set r13 into showdown_ready_rit_vk[0u8];",
+        "function apply_showdown_ready_rit_v1:",
+        "2563107729633599737917162762864339238636600083658522952125552115048995050082field",
+        "get showdown_ready_rit_vk[0u8] into r6;",
+        "snark.verify r6 25u8 r0 r1",
+        "call zgame_poker_state_v1.aleo/commit_showdown_ready_v1 r4 r5 into r6;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing RIT READY invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn showdown_terminal_rit_verifier_is_independently_keyed_and_atomic() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping showdown_terminal_rit_vk:",
+        "set r14 into showdown_terminal_rit_vk[0u8];",
+        "function apply_showdown_terminal_rit_v1:",
+        "2751625434323481196063622576293135158718434120731572714027493519507897316939field",
+        "call zgame_poker_state_v1.aleo/commit_showdown_terminal_v1 r2 r3 into r4;",
+        "get showdown_terminal_rit_vk[0u8] into r4;",
+        "snark.verify r4 29u8 r0 r1",
+        "await r2;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing RIT terminal invariant: {required}"
         );
     }
 }
@@ -365,7 +420,7 @@ fn next_hand_verifier_crosses_only_an_authenticated_terminal_boundary() {
         "set r10 into next_hand_vk[0u8];",
         "function apply_next_hand_v1:",
         "input r0 as [field; 29u32].private;",
-        "2242021237464512735065662186785955072717137285622777804409558460028135928730field",
+        "4527295845760670668854292486541022158403906197089757369768595729275788189842field",
         "call zgame_poker_state_v1.aleo/commit_next_hand_v1 r2 into r3;",
         "assert.eq r0[24u32] r2.arguments[0u32].overlay_opening_root;",
         "snark.verify r4 29u8 r0 r1",
@@ -392,9 +447,12 @@ fn showdown_terminal_verifier_is_independently_keyed_and_atomic() {
         "function apply_showdown_terminal_v1:",
         "input r0 as [field; 29u32].private;",
         "13313932744336215547354108929284637242758480382972043500645935275090799858field",
-        "cast 0u8 r0[14u32] r0[24u32] r0[25u32] into r3 as zgame_poker_state_v1.aleo/terminal_receipt_effect_v1;",
-        "call zgame_poker_state_v1.aleo/commit_terminal_v1 r2 r3 into r4;",
-        "assert.eq r0[14u32] r2.arguments[1u32].winner;",
+        "cast r0[13u32] r0[14u32] r0[19u32] r0[20u32] r0[24u32] r0[25u32] into r3 as zgame_poker_state_v1.aleo/showdown_receipt_effect_v1;",
+        "call zgame_poker_state_v1.aleo/commit_showdown_terminal_v1 r2 r3 into r4;",
+        "assert.eq r0[13u32] r2.arguments[1u32].winner_mask;",
+        "assert.eq r0[14u32] r2.arguments[1u32].gross_pot;",
+        "assert.eq r0[19u32] r2.arguments[1u32].ranks_root;",
+        "assert.eq r0[20u32] r2.arguments[1u32].payouts_root;",
         "assert.eq r0[24u32] r2.arguments[1u32].custody_commitment;",
         "get showdown_terminal_vk[0u8] into r4;",
         "snark.verify r4 29u8 r0 r1",
@@ -403,6 +461,34 @@ fn showdown_terminal_verifier_is_independently_keyed_and_atomic() {
         assert!(
             source.contains(required),
             "missing showdown verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn showdown_ready_verifier_advances_the_authenticated_overlay_before_terminal() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping showdown_ready_vk:",
+        "set r12 into showdown_ready_vk[0u8];",
+        "function apply_showdown_ready_v1:",
+        "input r0 as [field; 25u32].private;",
+        "5092244714223111285689941580354500928786500548667024715579132484263926707282field",
+        "ready_overlay_effect_v1;",
+        "call zgame_poker_state_v1.aleo/commit_showdown_ready_v1 r4 r5 into r6;",
+        "assert.eq r0[14u32] r3.arguments[1u32].pre_action_index;",
+        "assert.eq r0[15u32] r3.arguments[1u32].post_action_index;",
+        "snark.verify r6 25u8 r0 r1",
+        "await r3;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing showdown-ready verifier invariant: {required}"
         );
     }
 }

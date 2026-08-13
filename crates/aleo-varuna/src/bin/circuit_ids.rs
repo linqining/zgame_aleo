@@ -3,7 +3,8 @@ use aleo_varuna::{
     betting_timeout_terminal_circuit_id, call_continue_circuit_id, check_continue_circuit_id,
     check_round_advance_circuit_id, fold_continue_circuit_id, fold_uncontested_terminal_circuit_id,
     next_hand_circuit_id, raise_continue_circuit_id, round_advance_overlay_circuit_id,
-    showdown_terminal_circuit_id,
+    showdown_ready_circuit_id, showdown_ready_rit_circuit_id, showdown_terminal_circuit_id,
+    showdown_terminal_rit_circuit_id,
 };
 
 fn main() {
@@ -31,4 +32,10 @@ fn main() {
     );
     println!("next_hand={}", next_hand_circuit_id());
     println!("showdown_terminal={}", showdown_terminal_circuit_id());
+    println!("showdown_ready={}", showdown_ready_circuit_id());
+    println!("showdown_ready_rit={}", showdown_ready_rit_circuit_id());
+    println!(
+        "showdown_terminal_rit={}",
+        showdown_terminal_rit_circuit_id()
+    );
 }

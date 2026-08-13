@@ -13,6 +13,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aleo-deployment"
+version = "0.1.0"
+dependencies = [
+ "aleo-coordinator",
+ "aleo-finality",
+ "aleo-varuna",
+ "blake2",
+ "borsh",
+ "snarkvm-console",
+ "snarkvm-synthesizer-program",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "aleo-finality"
 version = "0.1.0"
 dependencies = [

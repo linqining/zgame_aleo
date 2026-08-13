@@ -14,6 +14,7 @@ pub type Digest = [u8; 32];
 pub const DEFAULT_MAX_UNCONFIRMED_PER_TABLE: u32 = 2;
 pub const DEFAULT_MAX_UNCONFIRMED_GLOBAL: u32 = 256;
 pub const DEFAULT_MAX_PROVING_ATTEMPTS: u32 = 8;
+pub const DEFAULT_PROVING_LEASE_SECONDS: u64 = 300;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum FinalityError {
@@ -205,6 +206,18 @@ impl ProofStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ProvingFence {
+    pub attempt: u32,
+    pub token: Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ProvingLease {
+    pub fence: ProvingFence,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct ProofJob {
     pub job_id: Digest,
     pub circuit_id: Digest,
@@ -217,6 +230,7 @@ pub struct ProofJob {
     pub expected_aleo_head: ExpectedAleoHead,
     pub status: ProofStatus,
     pub attempts: u32,
+    pub proving_lease: Option<ProvingLease>,
     pub accepted_at: u64,
     pub updated_at: u64,
     pub proof_digest: Option<Digest>,
@@ -237,6 +251,9 @@ impl ProofJob {
             || self.overlay_circuit_id.is_some() != self.overlay_manifest_digest.is_some()
             || self.overlay_circuit_id == Some([0; 32])
             || self.overlay_manifest_digest == Some([0; 32])
+            || self
+                .overlay_manifest_digest
+                .is_some_and(|digest| digest != self.manifest_digest)
         {
             return Err(FinalityError::Invalid(
                 "proof job has an incomplete or zero identity".into(),
@@ -245,6 +262,7 @@ impl ProofJob {
         if self.status != ProofStatus::Accepted
             || self.attempts != 0
             || self.proof_digest.is_some()
+            || self.proving_lease.is_some()
             || self.aleo_transaction_id.is_some()
             || self.finalized_block_height.is_some()
             || self.error.is_some()
@@ -329,7 +347,7 @@ pub struct ConfirmedBarrier {
     pub head: AleoTableHead,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum ConfirmedOperation {
     Timeout,
     TerminalSettlement,
@@ -533,7 +551,21 @@ impl FinalityState {
             .map(|job| job.job_id)
     }
 
-    pub fn claim_for_proving(&mut self, job_id: Digest, now: u64) -> Result<()> {
+    pub fn claim_for_proving(
+        &mut self,
+        job_id: Digest,
+        token: Digest,
+        now: u64,
+        lease_seconds: u64,
+    ) -> Result<ProvingLease> {
+        if !nonzero(token) || lease_seconds == 0 {
+            return Err(FinalityError::Invalid(
+                "proving lease token or duration is not canonical".into(),
+            ));
+        }
+        let expires_at = now
+            .checked_add(lease_seconds)
+            .ok_or_else(|| FinalityError::Invalid("proving lease expiry overflow".into()))?;
         let max_attempts = self.config.max_proving_attempts;
         let job = self.job_mut(job_id)?;
         if !matches!(
@@ -549,20 +581,59 @@ impl FinalityState {
         }
         job.status = ProofStatus::Proving;
         job.attempts += 1;
+        let lease = ProvingLease {
+            fence: ProvingFence {
+                attempt: job.attempts,
+                token,
+            },
+            expires_at,
+        };
+        job.proving_lease = Some(lease.clone());
         job.updated_at = now;
         job.error = None;
-        Ok(())
+        Ok(lease)
     }
 
-    pub fn record_proved(&mut self, job_id: Digest, proof_digest: Digest, now: u64) -> Result<()> {
+    pub fn renew_proving_lease(
+        &mut self,
+        job_id: Digest,
+        fence: &ProvingFence,
+        now: u64,
+        lease_seconds: u64,
+    ) -> Result<ProvingLease> {
+        if lease_seconds == 0 {
+            return Err(FinalityError::Invalid(
+                "proving lease duration is zero".into(),
+            ));
+        }
+        let expires_at = now
+            .checked_add(lease_seconds)
+            .ok_or_else(|| FinalityError::Invalid("proving lease expiry overflow".into()))?;
+        let job = self.job_mut(job_id)?;
+        Self::validate_proving_fence(job, fence, now)?;
+        let lease = ProvingLease {
+            fence: fence.clone(),
+            expires_at,
+        };
+        job.proving_lease = Some(lease.clone());
+        job.updated_at = now;
+        Ok(lease)
+    }
+
+    pub fn record_proved(
+        &mut self,
+        job_id: Digest,
+        fence: &ProvingFence,
+        proof_digest: Digest,
+        now: u64,
+    ) -> Result<()> {
         if !nonzero(proof_digest) {
             return Err(FinalityError::Invalid("proof digest is zero".into()));
         }
         let job = self.job_mut(job_id)?;
-        if job.status != ProofStatus::Proving {
-            return Err(FinalityError::Invalid("job is not Proving".into()));
-        }
+        Self::validate_proving_fence(job, fence, now)?;
         job.status = ProofStatus::Proved;
+        job.proving_lease = None;
         job.proof_digest = Some(proof_digest);
         job.updated_at = now;
         Ok(())
@@ -708,6 +779,7 @@ impl FinalityState {
     pub fn record_retryable_failure(
         &mut self,
         job_id: Digest,
+        fence: &ProvingFence,
         error: String,
         now: u64,
     ) -> Result<()> {
@@ -720,6 +792,7 @@ impl FinalityState {
         if exhausted {
             return self.record_permanent_failure(
                 job_id,
+                fence,
                 format!(
                     "proof exhausted {} attempts: {error}",
                     self.config.max_proving_attempts
@@ -728,12 +801,9 @@ impl FinalityState {
             );
         }
         let job = self.job_mut(job_id)?;
-        if job.status != ProofStatus::Proving {
-            return Err(FinalityError::Invalid(
-                "only an in-process proving attempt can be retried".into(),
-            ));
-        }
+        Self::validate_proving_fence(job, fence, now)?;
         job.status = ProofStatus::RetryableFailure;
+        job.proving_lease = None;
         job.updated_at = now;
         job.error = Some(error);
         job.proof_digest = None;
@@ -743,25 +813,59 @@ impl FinalityState {
     pub fn record_permanent_failure(
         &mut self,
         job_id: Digest,
+        fence: &ProvingFence,
         error: String,
         now: u64,
     ) -> Result<()> {
-        let table_id = self
-            .jobs
-            .get(&job_id)
-            .ok_or(FinalityError::UnknownJob)?
-            .pre_head
-            .table_id;
+        let job = self.jobs.get(&job_id).ok_or(FinalityError::UnknownJob)?;
+        Self::validate_proving_fence(job, fence, now)?;
+        let table_id = job.pre_head.table_id;
         self.freeze_job_and_table(job_id, table_id, error, now)
     }
 
     pub fn recover_after_restart(&mut self) {
-        for job in self.jobs.values_mut() {
-            if job.status == ProofStatus::Proving {
-                job.status = ProofStatus::Accepted;
-                job.error = None;
+        // A persisted lease remains authoritative across restart. Reclaim only
+        // through `expire_proving_leases`, which advances the attempt fence.
+    }
+
+    pub fn expire_proving_leases(&mut self, now: u64) -> Result<Vec<Digest>> {
+        let expired = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.status == ProofStatus::Proving
+                    && job
+                        .proving_lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.expires_at <= now)
+            })
+            .map(|job| job.job_id)
+            .collect::<Vec<_>>();
+        for job_id in &expired {
+            let (table_id, exhausted) = {
+                let job = self.jobs.get(job_id).ok_or(FinalityError::UnknownJob)?;
+                (
+                    job.pre_head.table_id,
+                    job.attempts >= self.config.max_proving_attempts,
+                )
+            };
+            if exhausted {
+                self.freeze_job_and_table(
+                    *job_id,
+                    table_id,
+                    "proving lease expired after the final allowed attempt".into(),
+                    now,
+                )?;
+            } else {
+                let job = self.job_mut(*job_id)?;
+                job.status = ProofStatus::RetryableFailure;
+                job.proving_lease = None;
+                job.updated_at = now;
+                job.error = Some("proving lease expired".into());
+                job.proof_digest = None;
             }
         }
+        Ok(expired)
     }
 
     /// Require an exact chain observation and a completely drained tentative
@@ -902,6 +1006,7 @@ impl FinalityState {
             candidate.pre_head.table_id == table_id && candidate.status != ProofStatus::Finalized
         }) {
             job.status = ProofStatus::PermanentFailure;
+            job.proving_lease = None;
             job.updated_at = now;
             job.error = Some(reason.clone());
         }
@@ -910,6 +1015,23 @@ impl FinalityState {
 
     fn job_mut(&mut self, job_id: Digest) -> Result<&mut ProofJob> {
         self.jobs.get_mut(&job_id).ok_or(FinalityError::UnknownJob)
+    }
+
+    fn validate_proving_fence(job: &ProofJob, fence: &ProvingFence, now: u64) -> Result<()> {
+        if job.status != ProofStatus::Proving {
+            return Err(FinalityError::Invalid("job is not Proving".into()));
+        }
+        let lease = job
+            .proving_lease
+            .as_ref()
+            .ok_or_else(|| FinalityError::Invalid("Proving job has no lease".into()))?;
+        if &lease.fence != fence {
+            return Err(FinalityError::Invalid("stale proving attempt fence".into()));
+        }
+        if lease.expires_at <= now {
+            return Err(FinalityError::Invalid("proving lease has expired".into()));
+        }
+        Ok(())
     }
 }
 
@@ -972,6 +1094,7 @@ mod tests {
             },
             status: ProofStatus::Accepted,
             attempts: 0,
+            proving_lease: None,
             accepted_at: 100,
             updated_at: 100,
             proof_digest: None,
@@ -982,8 +1105,10 @@ mod tests {
     }
 
     fn prove_and_submit(state: &mut FinalityState, id: u8, tx: &str) {
-        state.claim_for_proving(d(id), 101).unwrap();
-        state.record_proved(d(id), d(90 + id), 102).unwrap();
+        let lease = state.claim_for_proving(d(id), d(70 + id), 101, 30).unwrap();
+        state
+            .record_proved(d(id), &lease.fence, d(90 + id), 102)
+            .unwrap();
         state.record_prepared(d(id), 103).unwrap();
         state.record_submitted(d(id), tx.into(), 104).unwrap();
     }
@@ -998,12 +1123,16 @@ mod tests {
         state.admit(first).unwrap();
         state.admit(second).unwrap();
 
-        state.claim_for_proving(d(2), 101).unwrap();
-        state.record_proved(d(2), d(92), 102).unwrap();
+        let second_lease = state.claim_for_proving(d(2), d(72), 101, 30).unwrap();
+        state
+            .record_proved(d(2), &second_lease.fence, d(92), 102)
+            .unwrap();
         assert!(state.next_submittable(d(1)).is_none());
 
-        state.claim_for_proving(d(1), 103).unwrap();
-        state.record_proved(d(1), d(91), 104).unwrap();
+        let first_lease = state.claim_for_proving(d(1), d(71), 103, 30).unwrap();
+        state
+            .record_proved(d(1), &first_lease.fence, d(91), 104)
+            .unwrap();
         assert_eq!(state.next_submittable(d(1)).unwrap().job_id, d(1));
     }
 
@@ -1154,8 +1283,9 @@ mod tests {
         state.admit(first).unwrap();
         state.admit(second).unwrap();
         assert!(state.admit(job(3, h2, logical(23, 14))).is_err());
+        let lease = state.claim_for_proving(d(1), d(71), 109, 30).unwrap();
         state
-            .record_permanent_failure(d(1), "invalid witness".into(), 110)
+            .record_permanent_failure(d(1), &lease.fence, "invalid witness".into(), 110)
             .unwrap();
         let table = state.table(d(1)).unwrap();
         assert!(table.is_frozen());
@@ -1177,13 +1307,32 @@ mod tests {
     }
 
     #[test]
-    fn restart_requeues_only_in_process_proving() {
+    fn restart_preserves_the_persisted_proving_lease() {
         let mut state = FinalityState::default();
         let h0 = confirmed(20, 2, 90);
         state.register_table(h0).unwrap();
         state.admit(job(1, h0.logical, logical(21, 6))).unwrap();
-        state.claim_for_proving(d(1), 101).unwrap();
+        let lease = state.claim_for_proving(d(1), d(71), 101, 30).unwrap();
         state.recover_after_restart();
-        assert_eq!(state.job(d(1)).unwrap().status, ProofStatus::Accepted);
+        assert_eq!(state.job(d(1)).unwrap().status, ProofStatus::Proving);
+        assert_eq!(state.job(d(1)).unwrap().proving_lease, Some(lease));
+    }
+
+    #[test]
+    fn expired_lease_can_be_reclaimed_and_stale_worker_cannot_write() {
+        let mut state = FinalityState::default();
+        let h0 = confirmed(20, 2, 90);
+        state.register_table(h0).unwrap();
+        state.admit(job(1, h0.logical, logical(21, 6))).unwrap();
+        let first = state.claim_for_proving(d(1), d(71), 100, 10).unwrap();
+        assert!(state.record_proved(d(1), &first.fence, d(91), 110).is_err());
+        assert_eq!(state.expire_proving_leases(110).unwrap(), vec![d(1)]);
+        let second = state.claim_for_proving(d(1), d(72), 111, 10).unwrap();
+        assert_ne!(first.fence, second.fence);
+        assert!(state.record_proved(d(1), &first.fence, d(91), 112).is_err());
+        state
+            .record_proved(d(1), &second.fence, d(92), 112)
+            .unwrap();
+        assert_eq!(state.job(d(1)).unwrap().proof_digest, Some(d(92)));
     }
 }
