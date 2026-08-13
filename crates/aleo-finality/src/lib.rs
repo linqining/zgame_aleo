@@ -82,6 +82,56 @@ pub struct AleoTableHead {
     pub last_manifest_digest: Digest,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum AleoExecutionStatus {
+    Accepted,
+    Rejected,
+    Aborted,
+}
+
+/// Canonical evidence for one submitted transaction at one Aleo block height.
+///
+/// The mapping value is present only for an accepted execution. Rejected and
+/// aborted transactions are terminal observations too: they must freeze the
+/// tentative suffix instead of being polled forever as if they were pending.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct AleoFinalityObservation {
+    pub transaction_id: String,
+    pub block_height: u32,
+    pub block_hash: Digest,
+    pub state_root: Digest,
+    pub confirmation_depth: u32,
+    pub execution_status: AleoExecutionStatus,
+    pub table_head: Option<AleoTableHead>,
+}
+
+impl AleoFinalityObservation {
+    pub fn validate(&self) -> Result<()> {
+        if self.transaction_id.is_empty()
+            || self.block_height == 0
+            || !nonzero(self.block_hash)
+            || !nonzero(self.state_root)
+            || self.confirmation_depth == 0
+        {
+            return Err(FinalityError::Invalid(
+                "Aleo finality observation has an incomplete canonical block identity".into(),
+            ));
+        }
+        match (self.execution_status, self.table_head) {
+            (AleoExecutionStatus::Accepted, Some(head)) => head.validate(),
+            (AleoExecutionStatus::Rejected | AleoExecutionStatus::Aborted, None) => Ok(()),
+            (AleoExecutionStatus::Accepted, None) => Err(FinalityError::Invalid(
+                "accepted Aleo execution has no same-height table_head".into(),
+            )),
+            (AleoExecutionStatus::Rejected | AleoExecutionStatus::Aborted, Some(_)) => {
+                Err(FinalityError::Invalid(
+                    "failed Aleo execution unexpectedly carries a post-state table_head".into(),
+                ))
+            }
+        }
+    }
+}
+
 impl AleoTableHead {
     pub fn validate(self) -> Result<()> {
         self.logical.validate()?;
@@ -236,6 +286,10 @@ pub struct ProofJob {
     pub proof_digest: Option<Digest>,
     pub aleo_transaction_id: Option<String>,
     pub finalized_block_height: Option<u32>,
+    pub finalized_block_hash: Option<Digest>,
+    pub finalized_state_root: Option<Digest>,
+    pub finalized_confirmation_depth: Option<u32>,
+    pub finalized_execution_status: Option<AleoExecutionStatus>,
     pub error: Option<String>,
 }
 
@@ -265,6 +319,10 @@ impl ProofJob {
             || self.proving_lease.is_some()
             || self.aleo_transaction_id.is_some()
             || self.finalized_block_height.is_some()
+            || self.finalized_block_hash.is_some()
+            || self.finalized_state_root.is_some()
+            || self.finalized_confirmation_depth.is_some()
+            || self.finalized_execution_status.is_some()
             || self.error.is_some()
             || self.updated_at != self.accepted_at
         {
@@ -398,6 +456,20 @@ impl FinalityState {
 
     pub const fn config(&self) -> Config {
         self.config
+    }
+
+    /// Change admission limits only while the speculative window is fully
+    /// drained. This makes a persisted configuration change unambiguous across
+    /// restart and prevents shrinking a window underneath live proof jobs.
+    pub fn reconfigure(&mut self, config: Config) -> Result<()> {
+        config.validate()?;
+        if self.global_unconfirmed_count() != 0 {
+            return Err(FinalityError::Barrier(
+                "cannot reconfigure finality while proof jobs are unresolved".into(),
+            ));
+        }
+        self.config = config;
+        Ok(())
     }
 
     pub fn table(&self, table_id: Digest) -> Option<&TableState> {
@@ -717,12 +789,10 @@ impl FinalityState {
     pub fn reconcile_finalized(
         &mut self,
         job_id: Digest,
-        observed_transaction_id: &str,
-        finalized_block_height: u32,
-        observed_head: AleoTableHead,
+        observation: &AleoFinalityObservation,
         now: u64,
     ) -> Result<ReconcileOutcome> {
-        observed_head.validate()?;
+        observation.validate()?;
         let (table_id, pre_head, expected, submitted_id) = {
             let job = self.jobs.get(&job_id).ok_or(FinalityError::UnknownJob)?;
             if job.status != ProofStatus::Submitted {
@@ -737,7 +807,7 @@ impl FinalityState {
                 })?,
             )
         };
-        if submitted_id != observed_transaction_id {
+        if submitted_id != observation.transaction_id {
             return Err(FinalityError::Invalid(
                 "finality observation belongs to a different transaction".into(),
             ));
@@ -752,7 +822,29 @@ impl FinalityState {
             ));
         }
 
-        let expected_head = expected.finalized_at(finalized_block_height);
+        if observation.execution_status != AleoExecutionStatus::Accepted {
+            let reason = format!(
+                "submitted Aleo transaction reached terminal status {:?} in block {}",
+                observation.execution_status, observation.block_height
+            );
+            let job = self.job_mut(job_id)?;
+            job.finalized_block_height = Some(observation.block_height);
+            job.finalized_block_hash = Some(observation.block_hash);
+            job.finalized_state_root = Some(observation.state_root);
+            job.finalized_confirmation_depth = Some(observation.confirmation_depth);
+            job.finalized_execution_status = Some(observation.execution_status);
+            self.freeze_job_and_table(job_id, table_id, reason, now)?;
+            return Ok(ReconcileOutcome::Frozen);
+        }
+        let observed_head = observation
+            .table_head
+            .expect("validated accepted observation carries a table head");
+        if observed_head.logical.table_id != table_id {
+            return Err(FinalityError::Invalid(
+                "finality observation table_head belongs to a different table".into(),
+            ));
+        }
+        let expected_head = expected.finalized_at(observation.block_height);
         if expected_head.as_ref().is_err() || expected_head.as_ref().ok() != Some(&observed_head) {
             let reason = match expected_head {
                 Ok(expected_head) => format!(
@@ -770,7 +862,11 @@ impl FinalityState {
             .confirmed_head = observed_head;
         let job = self.job_mut(job_id)?;
         job.status = ProofStatus::Finalized;
-        job.finalized_block_height = Some(finalized_block_height);
+        job.finalized_block_height = Some(observation.block_height);
+        job.finalized_block_hash = Some(observation.block_hash);
+        job.finalized_state_root = Some(observation.state_root);
+        job.finalized_confirmation_depth = Some(observation.confirmation_depth);
+        job.finalized_execution_status = Some(observation.execution_status);
         job.updated_at = now;
         job.error = None;
         Ok(ReconcileOutcome::Finalized)
@@ -1100,7 +1196,27 @@ mod tests {
             proof_digest: None,
             aleo_transaction_id: None,
             finalized_block_height: None,
+            finalized_block_hash: None,
+            finalized_state_root: None,
+            finalized_confirmation_depth: None,
+            finalized_execution_status: None,
             error: None,
+        }
+    }
+
+    fn observation(
+        transaction_id: &str,
+        height: u32,
+        head: AleoTableHead,
+    ) -> AleoFinalityObservation {
+        AleoFinalityObservation {
+            transaction_id: transaction_id.into(),
+            block_height: height,
+            block_hash: d(98),
+            state_root: d(99),
+            confirmation_depth: 3,
+            execution_status: AleoExecutionStatus::Accepted,
+            table_head: Some(head),
         }
     }
 
@@ -1148,12 +1264,105 @@ mod tests {
 
         assert_eq!(
             state
-                .reconcile_finalized(d(1), "at1transition21", 200, expected, 105)
+                .reconcile_finalized(d(1), &observation("at1transition21", 200, expected), 105)
                 .unwrap(),
             ReconcileOutcome::Finalized
         );
         assert_eq!(state.table(d(1)).unwrap().confirmed_head, expected);
         assert_eq!(state.job(d(1)).unwrap().finalized_block_height, Some(200));
+        assert_eq!(state.job(d(1)).unwrap().finalized_block_hash, Some(d(98)));
+        assert_eq!(state.job(d(1)).unwrap().finalized_state_root, Some(d(99)));
+        assert_eq!(
+            state.job(d(1)).unwrap().finalized_confirmation_depth,
+            Some(3)
+        );
+        assert_eq!(
+            state.job(d(1)).unwrap().finalized_execution_status,
+            Some(AleoExecutionStatus::Accepted)
+        );
+    }
+
+    #[test]
+    fn rejected_transaction_is_terminal_and_freezes_without_rewind() {
+        let mut state = FinalityState::default();
+        let h0 = confirmed(20, 2, 90);
+        let post = logical(21, 6);
+        state.register_table(h0).unwrap();
+        state.admit(job(1, h0.logical, post)).unwrap();
+        prove_and_submit(&mut state, 1, "at1transition21");
+        let rejected = AleoFinalityObservation {
+            transaction_id: "at1transition21".into(),
+            block_height: 200,
+            block_hash: d(98),
+            state_root: d(99),
+            confirmation_depth: 3,
+            execution_status: AleoExecutionStatus::Rejected,
+            table_head: None,
+        };
+        assert_eq!(
+            state.reconcile_finalized(d(1), &rejected, 105).unwrap(),
+            ReconcileOutcome::Frozen
+        );
+        assert_eq!(state.table(d(1)).unwrap().confirmed_head, h0);
+        assert_eq!(state.table(d(1)).unwrap().tentative_head, post);
+        assert_eq!(
+            state.job(d(1)).unwrap().status,
+            ProofStatus::PermanentFailure
+        );
+        assert_eq!(
+            state.job(d(1)).unwrap().finalized_execution_status,
+            Some(AleoExecutionStatus::Rejected)
+        );
+    }
+
+    #[test]
+    fn observation_shape_cannot_mix_failed_execution_and_post_state() {
+        let head = confirmed(20, 2, 90);
+        let invalid = AleoFinalityObservation {
+            transaction_id: "at1failed".into(),
+            block_height: 200,
+            block_hash: d(98),
+            state_root: d(99),
+            confirmation_depth: 3,
+            execution_status: AleoExecutionStatus::Aborted,
+            table_head: Some(head),
+        };
+        assert!(matches!(invalid.validate(), Err(FinalityError::Invalid(_))));
+    }
+
+    #[test]
+    fn finality_config_changes_only_after_window_drains() {
+        let strict = Config {
+            max_unconfirmed_per_table: 1,
+            max_unconfirmed_global: 64,
+            max_proving_attempts: 8,
+        };
+        let responsive = Config {
+            max_unconfirmed_per_table: 2,
+            max_unconfirmed_global: 64,
+            max_proving_attempts: 8,
+        };
+        let h0 = confirmed(20, 2, 90);
+        let mut state = FinalityState::new(strict).unwrap();
+        state.register_table(h0).unwrap();
+        state.admit(job(1, h0.logical, logical(21, 6))).unwrap();
+        assert!(matches!(
+            state.reconfigure(responsive),
+            Err(FinalityError::Barrier(_))
+        ));
+
+        prove_and_submit(&mut state, 1, "at1transition21");
+        let expected = state
+            .job(d(1))
+            .unwrap()
+            .expected_aleo_head
+            .finalized_at(200)
+            .unwrap();
+        state
+            .reconcile_finalized(d(1), &observation("at1transition21", 200, expected), 105)
+            .unwrap();
+        state.reconfigure(responsive).unwrap();
+        assert_eq!(state.config(), responsive);
     }
 
     #[test]
@@ -1174,7 +1383,7 @@ mod tests {
         wrong.logical.state_root = d(99);
         assert_eq!(
             state
-                .reconcile_finalized(d(1), "at1transition21", 200, wrong, 105)
+                .reconcile_finalized(d(1), &observation("at1transition21", 200, wrong), 105)
                 .unwrap(),
             ReconcileOutcome::Frozen
         );
@@ -1200,7 +1409,7 @@ mod tests {
         ));
         prove_and_submit(&mut state, 1, "at1transition21");
         state
-            .reconcile_finalized(d(1), "at1transition21", 200, expected, 105)
+            .reconcile_finalized(d(1), &observation("at1transition21", 200, expected), 105)
             .unwrap();
         assert!(state.confirmed_barrier(d(1), expected).is_ok());
 

@@ -12,19 +12,23 @@ use std::{
 };
 
 use aleo_finality::{
-    AleoTableHead, ConfirmedOperation, DEFAULT_PROVING_LEASE_SECONDS, Digest, FinalityError,
-    FinalityState, HeadProgression, ProofJob, ProvingFence, ProvingLease, ReconcileOutcome,
+    AleoFinalityObservation, AleoTableHead, Config as FinalityConfig, ConfirmedOperation,
+    DEFAULT_PROVING_LEASE_SECONDS, Digest, FinalityError, FinalityState, HeadProgression, ProofJob,
+    ProvingFence, ProvingLease, ReconcileOutcome,
 };
 use blake2::{Blake2b512, Digest as BlakeDigest};
 use borsh::{BorshDeserialize, BorshSerialize};
 use thiserror::Error;
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 6;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROOF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROVED_ARTIFACT_BYTES: usize = 9 * 1024 * 1024;
+pub const ALEO_VARUNA_PROOF_BYTES: usize = 957;
 const MAX_TRANSACTION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TENTATIVE_STATE_BYTES: usize = 16 * 1024 * 1024;
-const PROVING_PAYLOAD_SCHEMA_VERSION: u16 = 2;
+const PROVING_PAYLOAD_SCHEMA_VERSION: u16 = 3;
+const PROVED_ARTIFACT_SCHEMA_VERSION: u16 = 1;
 const TENTATIVE_STATE_SCHEMA_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
@@ -67,6 +71,18 @@ pub enum AuthorityPolicy {
 pub enum FinalityPolicy {
     BoundedAsync,
     ConfirmedOnly(ConfirmedOperation),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+pub enum AleoExecutionArgumentKind {
+    ParentStatement = 1,
+    ParentProof = 2,
+    OverlayStatement = 3,
+    OverlayProof = 4,
+    ActorAddress = 5,
+    ActorSignature = 6,
 }
 
 impl RelationKind {
@@ -130,7 +146,9 @@ impl RelationKind {
             Self::BettingTimeoutContinue
             | Self::BettingTimeoutTerminal
             | Self::ShowdownTerminal
-            | Self::ShowdownTerminalRit => AuthorityPolicy::Permissionless,
+            | Self::ShowdownTerminalRit
+            | Self::ShowdownReady
+            | Self::ShowdownReadyRit => AuthorityPolicy::Permissionless,
             Self::NextHand => AuthorityPolicy::TableOperator,
             _ => AuthorityPolicy::ActorSigner,
         }
@@ -140,6 +158,42 @@ impl RelationKind {
         match self.confirmed_operation() {
             Some(operation) => FinalityPolicy::ConfirmedOnly(operation),
             None => FinalityPolicy::BoundedAsync,
+        }
+    }
+
+    /// Index in the exact Leo statement, including the leading verifier
+    /// `1field`. Circuit public input `actor` is index 14 for the actor-bound
+    /// relation families and therefore index 15 in the Leo statement.
+    pub const fn actor_statement_index(self) -> Option<u16> {
+        match self.authority_policy() {
+            AuthorityPolicy::ActorSigner => Some(15),
+            AuthorityPolicy::TableOperator | AuthorityPolicy::Permissionless => None,
+        }
+    }
+
+    pub const fn execution_argument_kinds(self) -> &'static [AleoExecutionArgumentKind] {
+        const ACTOR: &[AleoExecutionArgumentKind] = &[
+            AleoExecutionArgumentKind::ParentStatement,
+            AleoExecutionArgumentKind::ParentProof,
+            AleoExecutionArgumentKind::ActorSignature,
+            AleoExecutionArgumentKind::ActorAddress,
+        ];
+        const PERMISSIONLESS: &[AleoExecutionArgumentKind] = &[
+            AleoExecutionArgumentKind::ParentStatement,
+            AleoExecutionArgumentKind::ParentProof,
+        ];
+        const ROUND_ADVANCE: &[AleoExecutionArgumentKind] = &[
+            AleoExecutionArgumentKind::ParentStatement,
+            AleoExecutionArgumentKind::ParentProof,
+            AleoExecutionArgumentKind::OverlayStatement,
+            AleoExecutionArgumentKind::OverlayProof,
+            AleoExecutionArgumentKind::ActorSignature,
+            AleoExecutionArgumentKind::ActorAddress,
+        ];
+        match self {
+            Self::CheckRoundAdvance => ROUND_ADVANCE,
+            _ if matches!(self.authority_policy(), AuthorityPolicy::ActorSigner) => ACTOR,
+            _ => PERMISSIONLESS,
         }
     }
 }
@@ -154,6 +208,10 @@ pub struct AuthenticatedRelationDeployment {
     pub effect_kind: EffectKind,
     pub authority_policy: AuthorityPolicy,
     pub finality_policy: FinalityPolicy,
+    /// Manifest-authenticated source for the address argument of ActorSigner
+    /// Leo functions. Other authority policies omit the explicit argument.
+    pub actor_statement_index: Option<u16>,
+    pub execution_argument_kinds: Vec<AleoExecutionArgumentKind>,
     pub artifact_digest: Digest,
 }
 
@@ -174,6 +232,11 @@ impl AuthenticatedRelationDeployment {
             || self.leo_function.is_empty()
             || self.effect_kind != self.relation.effect_kind()
             || self.authority_policy != self.relation.authority_policy()
+            || self.actor_statement_index != self.relation.actor_statement_index()
+            || self.execution_argument_kinds != self.relation.execution_argument_kinds()
+            || self
+                .actor_statement_index
+                .is_some_and(|index| index >= self.parent.public_input_count + 1)
             || self.artifact_digest == [0; 32]
             || self.finality_policy != self.relation.finality_policy()
         {
@@ -313,16 +376,162 @@ pub struct ProvingPayload {
     pub overlay: Option<RelationBinding>,
     pub parent_statement: LeoPublicStatement,
     pub overlay_statement: Option<LeoPublicStatement>,
+    /// One-shot authorization signed by the proof-bound actor before proving.
+    /// It signs the complete parent Leo statement, so the executor cannot
+    /// change the relation, amount, roots, sequence, transition or nullifier.
+    pub actor_authorization: Option<ActorAuthorization>,
     pub pre_head: aleo_finality::LogicalHead,
     pub post_head: aleo_finality::LogicalHead,
     pub witness_codec: u16,
     pub witness: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ActorAuthorization {
+    pub address: String,
+    pub address_field: Digest,
+    pub signature: String,
+}
+
+impl ActorAuthorization {
+    fn validate(&self) -> Result<()> {
+        if !canonical_aleo_address(&self.address)
+            || self.address_field == [0; 32]
+            || !canonical_aleo_signature(&self.signature)
+        {
+            return Err(RepositoryError::Corruption(
+                "actor authorization is not canonically encoded".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedProvingPayload {
     pub payload: ProvingPayload,
     pub lease: ProvingLease,
+}
+
+/// Authenticated output of one relation worker. RoundAdvance deliberately
+/// carries two independently keyed proofs; every other relation carries only
+/// the parent proof. Persisting this envelope instead of opaque proof bytes
+/// prevents transaction construction from guessing which proof it received.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ProvedArtifact {
+    pub schema_version: u16,
+    pub relation: RelationKind,
+    pub parent_circuit_id: Digest,
+    pub parent_manifest_digest: Digest,
+    pub overlay_circuit_id: Option<Digest>,
+    pub overlay_manifest_digest: Option<Digest>,
+    pub parent_proof: Vec<u8>,
+    pub overlay_proof: Option<Vec<u8>>,
+}
+
+impl ProvedArtifact {
+    pub fn new(
+        payload: &ProvingPayload,
+        parent_proof: Vec<u8>,
+        overlay_proof: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let artifact = Self {
+            schema_version: PROVED_ARTIFACT_SCHEMA_VERSION,
+            relation: payload.relation,
+            parent_circuit_id: payload.parent.circuit_id,
+            parent_manifest_digest: payload.parent.manifest_digest,
+            overlay_circuit_id: payload.overlay.as_ref().map(|binding| binding.circuit_id),
+            overlay_manifest_digest: payload
+                .overlay
+                .as_ref()
+                .map(|binding| binding.manifest_digest),
+            parent_proof,
+            overlay_proof,
+        };
+        artifact.validate()?;
+        artifact.validate_payload(payload)?;
+        Ok(artifact)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.schema_version != PROVED_ARTIFACT_SCHEMA_VERSION
+            || self.parent_circuit_id == [0; 32]
+            || self.parent_manifest_digest == [0; 32]
+            || self.parent_proof.len() != ALEO_VARUNA_PROOF_BYTES
+            || self.overlay_circuit_id.is_some() != self.overlay_manifest_digest.is_some()
+            || self.overlay_circuit_id.is_some() != self.overlay_proof.is_some()
+            || self.overlay_circuit_id == Some([0; 32])
+            || self.overlay_manifest_digest == Some([0; 32])
+            || self
+                .overlay_manifest_digest
+                .is_some_and(|digest| digest != self.parent_manifest_digest)
+            || self.relation.overlay_public_input_count().is_some() != self.overlay_proof.is_some()
+            || self
+                .overlay_proof
+                .as_ref()
+                .is_some_and(|proof| proof.len() != ALEO_VARUNA_PROOF_BYTES)
+        {
+            return Err(RepositoryError::Corruption(
+                "proved artifact shape or authenticated binding is not canonical".into(),
+            ));
+        }
+        validate_len(&self.parent_proof, MAX_PROOF_BYTES, "parent Varuna proof")?;
+        if let Some(proof) = &self.overlay_proof {
+            validate_len(proof, MAX_PROOF_BYTES, "overlay Varuna proof")?;
+        }
+        Ok(())
+    }
+
+    fn validate_payload(&self, payload: &ProvingPayload) -> Result<()> {
+        self.validate()?;
+        if self.relation != payload.relation
+            || self.parent_circuit_id != payload.parent.circuit_id
+            || self.parent_manifest_digest != payload.parent.manifest_digest
+            || self.overlay_circuit_id != payload.overlay.as_ref().map(|binding| binding.circuit_id)
+            || self.overlay_manifest_digest
+                != payload
+                    .overlay
+                    .as_ref()
+                    .map(|binding| binding.manifest_digest)
+        {
+            return Err(RepositoryError::Corruption(
+                "proved artifact differs from its typed proving payload".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_job(&self, job: &ProofJob) -> Result<()> {
+        self.validate()?;
+        if self.parent_circuit_id != job.circuit_id
+            || self.parent_manifest_digest != job.manifest_digest
+            || self.overlay_circuit_id != job.overlay_circuit_id
+            || self.overlay_manifest_digest != job.overlay_manifest_digest
+        {
+            return Err(RepositoryError::Corruption(
+                "proved artifact differs from its proof job".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let bytes = borsh::to_vec(self).map_err(|error| {
+            RepositoryError::Corruption(format!("encode proved artifact: {error}"))
+        })?;
+        validate_len(&bytes, MAX_PROVED_ARTIFACT_BYTES, "encoded proved artifact")?;
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        validate_len(bytes, MAX_PROVED_ARTIFACT_BYTES, "encoded proved artifact")?;
+        let artifact = Self::try_from_slice(bytes).map_err(|error| {
+            RepositoryError::Corruption(format!("decode proved artifact: {error}"))
+        })?;
+        artifact.validate()?;
+        Ok(artifact)
+    }
 }
 
 /// Durable adapter-owned poker state material for one tentative head. The
@@ -399,6 +608,7 @@ impl ProvingPayload {
         overlay: Option<RelationBinding>,
         parent_statement: LeoPublicStatement,
         overlay_statement: Option<LeoPublicStatement>,
+        actor_authorization: Option<ActorAuthorization>,
         pre_head: aleo_finality::LogicalHead,
         post_head: aleo_finality::LogicalHead,
         witness_codec: u16,
@@ -411,6 +621,7 @@ impl ProvingPayload {
             overlay,
             parent_statement,
             overlay_statement,
+            actor_authorization,
             pre_head,
             post_head,
             witness_codec,
@@ -463,6 +674,40 @@ impl ProvingPayload {
             return Err(RepositoryError::Corruption(
                 "typed proving payload shape is not canonical".into(),
             ));
+        }
+        match (
+            self.relation.actor_statement_index(),
+            &self.actor_authorization,
+        ) {
+            (Some(index), Some(authorization)) => {
+                authorization.validate()?;
+                let actor = self
+                    .parent_statement
+                    .fields
+                    .get(usize::from(index))
+                    .copied()
+                    .ok_or_else(|| {
+                        RepositoryError::Corruption(
+                            "actor index escapes the authenticated parent statement".into(),
+                        )
+                    })?;
+                if actor != authorization.address_field {
+                    return Err(RepositoryError::Corruption(
+                        "actor authorization address differs from the Varuna statement".into(),
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Err(RepositoryError::Corruption(
+                    "actor-bound relation is missing its one-shot authorization".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(RepositoryError::Corruption(
+                    "non-actor relation unexpectedly carries actor authorization".into(),
+                ));
+            }
+            (None, None) => {}
         }
         if let Some(overlay) = &self.overlay {
             overlay.validate()?;
@@ -526,6 +771,136 @@ pub struct SignedTransaction {
     pub bytes: Vec<u8>,
 }
 
+/// Canonical, transport-independent Aleo execution input. This is the exact
+/// program/function/argument sequence that a concrete snarkVM signer must
+/// sign; RPC JSON and REST encodings deliberately remain outside this layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AleoExecutionRequest {
+    pub relation: RelationKind,
+    pub program: String,
+    pub function: String,
+    pub arguments: Vec<AleoExecutionArgument>,
+    pub deployment_artifact_digest: Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AleoExecutionArgument {
+    FieldArray(Vec<Digest>),
+    Proof(Vec<u8>),
+    Address(String),
+    Signature(String),
+}
+
+impl AleoExecutionRequest {
+    pub fn build(
+        job: &ProofJob,
+        payload: &ProvingPayload,
+        proof: &ProvedArtifact,
+        deployment: &AuthenticatedRelationDeployment,
+    ) -> Result<Self> {
+        payload.validate()?;
+        deployment.validate_payload(payload)?;
+        payload.validate_job(job)?;
+        proof.validate_job(job)?;
+        proof.validate_payload(payload)?;
+
+        let actor_authorization = payload.actor_authorization.as_ref();
+
+        let mut arguments = Vec::with_capacity(deployment.execution_argument_kinds.len());
+        for kind in &deployment.execution_argument_kinds {
+            arguments.push(match kind {
+                AleoExecutionArgumentKind::ParentStatement => {
+                    AleoExecutionArgument::FieldArray(payload.parent_statement.fields.clone())
+                }
+                AleoExecutionArgumentKind::ParentProof => {
+                    AleoExecutionArgument::Proof(proof.parent_proof.clone())
+                }
+                AleoExecutionArgumentKind::OverlayStatement => AleoExecutionArgument::FieldArray(
+                    payload
+                        .overlay_statement
+                        .as_ref()
+                        .ok_or_else(|| {
+                            RepositoryError::Corruption(
+                                "authenticated execution ABI requires an overlay statement".into(),
+                            )
+                        })?
+                        .fields
+                        .clone(),
+                ),
+                AleoExecutionArgumentKind::OverlayProof => {
+                    AleoExecutionArgument::Proof(proof.overlay_proof.clone().ok_or_else(|| {
+                        RepositoryError::Corruption(
+                            "authenticated execution ABI requires an overlay proof".into(),
+                        )
+                    })?)
+                }
+                AleoExecutionArgumentKind::ActorAddress => AleoExecutionArgument::Address(
+                    actor_authorization
+                        .map(|authorization| authorization.address.clone())
+                        .ok_or_else(|| {
+                            RepositoryError::Corruption(
+                                "authenticated execution ABI requires an actor address".into(),
+                            )
+                        })?,
+                ),
+                AleoExecutionArgumentKind::ActorSignature => AleoExecutionArgument::Signature(
+                    actor_authorization
+                        .map(|authorization| authorization.signature.clone())
+                        .ok_or_else(|| {
+                            RepositoryError::Corruption(
+                                "authenticated execution ABI requires an actor signature".into(),
+                            )
+                        })?,
+                ),
+            });
+        }
+
+        let request = Self {
+            relation: payload.relation,
+            program: deployment.leo_program.clone(),
+            function: deployment.leo_function.clone(),
+            arguments,
+            deployment_artifact_digest: deployment.artifact_digest,
+        };
+        request.validate(deployment)?;
+        Ok(request)
+    }
+
+    fn validate(&self, deployment: &AuthenticatedRelationDeployment) -> Result<()> {
+        if self.relation != deployment.relation
+            || self.program != deployment.leo_program
+            || self.function != deployment.leo_function
+            || self.program.is_empty()
+            || self.function.is_empty()
+            || self.deployment_artifact_digest != deployment.artifact_digest
+            || self.arguments.len() != deployment.execution_argument_kinds.len()
+        {
+            return Err(RepositoryError::Corruption(
+                "Aleo execution request differs from the authenticated deployment ABI".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn canonical_aleo_address(address: &str) -> bool {
+    address.starts_with("aleo1")
+        && address.len() >= 8
+        && address.len() <= 128
+        && address
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+fn canonical_aleo_signature(signature: &str) -> bool {
+    signature.starts_with("sign1")
+        && signature.len() >= 16
+        && signature.len() <= 256
+        && signature
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProvingFailure {
     Retryable(String),
@@ -534,16 +909,28 @@ pub enum ProvingFailure {
 
 pub trait RelationProver {
     fn binding(&self) -> WorkerBinding;
-    fn prove(&mut self, payload: &ProvingPayload) -> std::result::Result<Vec<u8>, ProvingFailure>;
+    fn prove(
+        &mut self,
+        payload: &ProvingPayload,
+    ) -> std::result::Result<ProvedArtifact, ProvingFailure>;
 }
 
-pub trait AleoTransactionBuilder {
-    fn build_signed(
+pub trait AleoExecutionSigner {
+    fn sign_exact(
         &mut self,
-        job: &ProofJob,
-        payload: &ProvingPayload,
-        proof: &[u8],
+        request: &AleoExecutionRequest,
     ) -> std::result::Result<SignedTransaction, String>;
+}
+
+/// Admission boundary for network-specific actor signatures. The coordinator
+/// owns the durable queue but deliberately does not depend on snarkVM account
+/// types, so an Aleo adapter must authenticate actor-bound payloads before any
+/// proving work is persisted.
+pub trait ActorAuthorizationVerifier {
+    fn verify_actor_authorization(
+        &self,
+        payload: &ProvingPayload,
+    ) -> std::result::Result<(), String>;
 }
 
 pub trait AleoRpc {
@@ -555,7 +942,7 @@ pub trait AleoRpc {
         &mut self,
         transaction_id: &str,
         table_id: Digest,
-    ) -> std::result::Result<Option<(u32, AleoTableHead)>, String>;
+    ) -> std::result::Result<Option<AleoFinalityObservation>, String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -596,6 +983,13 @@ pub struct Repository {
 
 impl Repository {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_config(root, FinalityConfig::default())
+    }
+
+    /// Open a repository with an exact persisted finality configuration.
+    /// Existing repositories reject a mismatched runtime configuration instead
+    /// of silently changing their speculative safety window after restart.
+    pub fn open_with_config(root: impl AsRef<Path>, config: FinalityConfig) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         fs::create_dir_all(root.join("payloads"))?;
@@ -613,8 +1007,20 @@ impl Repository {
             }
             decoded
         } else {
-            Snapshot::default()
+            Snapshot {
+                schema_version: SCHEMA_VERSION,
+                finality: FinalityState::new(config)?,
+                outbox: BTreeMap::new(),
+                tentative_states: BTreeMap::new(),
+            }
         };
+        if snapshot.finality.config() != config {
+            return Err(RepositoryError::Corruption(format!(
+                "persisted finality config {:?} differs from requested {:?}",
+                snapshot.finality.config(),
+                config
+            )));
+        }
         snapshot.finality.recover_after_restart();
         let repository = Self {
             root,
@@ -623,6 +1029,15 @@ impl Repository {
         };
         repository.persist()?;
         Ok(repository)
+    }
+
+    /// Persistently change finality limits only after all tentative work has
+    /// drained. Production can therefore move from a strict window of one to a
+    /// responsive window of two without changing relation manifests.
+    pub fn reconfigure_finality(&mut self, config: FinalityConfig) -> Result<()> {
+        let mut candidate = self.snapshot.clone();
+        candidate.finality.reconfigure(config)?;
+        self.commit(candidate)
     }
 
     pub const fn finality(&self) -> &FinalityState {
@@ -717,6 +1132,7 @@ impl Repository {
         let claimed = self.claim_for_worker(binding, job_id, now)?;
         match prover.prove(&claimed.payload) {
             Ok(proof) => {
+                proof.validate_payload(&claimed.payload)?;
                 self.record_proved(job_id, &claimed.lease.fence, &proof, now)?;
             }
             Err(ProvingFailure::Retryable(error)) => {
@@ -729,10 +1145,10 @@ impl Repository {
         Ok(Some(job_id))
     }
 
-    pub fn prepare_next_submission<B: AleoTransactionBuilder, R: DeploymentRegistry>(
+    pub fn prepare_next_submission<S: AleoExecutionSigner, R: DeploymentRegistry>(
         &mut self,
         table_id: Digest,
-        builder: &mut B,
+        signer: &mut S,
         registry: &R,
         now: u64,
     ) -> Result<Option<Digest>> {
@@ -751,10 +1167,11 @@ impl Repository {
             .ok_or(FinalityError::UnknownJob)?
             .clone();
         let payload = self.typed_payload(job_id)?;
-        authenticated_deployment(registry, &payload)?;
+        let deployment = authenticated_deployment(registry, &payload)?;
         let proof = self.proved_artifact(job_id)?;
-        let transaction = builder
-            .build_signed(&job, &payload, &proof)
+        let request = AleoExecutionRequest::build(&job, &payload, &proof, &deployment)?;
+        let transaction = signer
+            .sign_exact(&request)
             .map_err(RepositoryError::Adapter)?;
         if transaction.transaction_id.is_empty() || transaction.bytes.is_empty() {
             return Err(RepositoryError::Adapter(
@@ -816,10 +1233,10 @@ impl Repository {
         let observation = rpc
             .finalized_observation(&transaction_id, job.pre_head.table_id)
             .map_err(RepositoryError::Adapter)?;
-        let Some((height, head)) = observation else {
+        let Some(observation) = observation else {
             return Ok(None);
         };
-        self.reconcile_finalized(job_id, &transaction_id, height, head, now)
+        self.reconcile_finalized(job_id, &observation, now)
             .map(Some)
     }
 
@@ -860,15 +1277,21 @@ impl Repository {
         self.commit(candidate)
     }
 
-    pub fn admit_typed<R: DeploymentRegistry>(
+    pub fn admit_typed<R: DeploymentRegistry, V: ActorAuthorizationVerifier>(
         &mut self,
         job: ProofJob,
         payload: &ProvingPayload,
         state: &TentativeStateArtifact,
         registry: &R,
+        authorization_verifier: &V,
     ) -> Result<()> {
         authenticated_deployment(registry, payload)?;
         payload.validate_job(&job)?;
+        if payload.relation.actor_statement_index().is_some() {
+            authorization_verifier
+                .verify_actor_authorization(payload)
+                .map_err(RepositoryError::Adapter)?;
+        }
         if payload.relation.confirmed_operation().is_some() {
             return Err(RepositoryError::Corruption(
                 "confirmed-only relation requires admit_confirmed_typed".into(),
@@ -881,17 +1304,23 @@ impl Repository {
     /// Admit a terminal or otherwise destructive relation only from an exact,
     /// fully drained Aleo-confirmed head. Admission itself opens the next
     /// bounded job, so the barrier must be checked before mutating finality.
-    pub fn admit_confirmed_typed<R: DeploymentRegistry>(
+    pub fn admit_confirmed_typed<R: DeploymentRegistry, V: ActorAuthorizationVerifier>(
         &mut self,
         job: ProofJob,
         payload: &ProvingPayload,
         state: &TentativeStateArtifact,
         registry: &R,
+        authorization_verifier: &V,
         observed_head: AleoTableHead,
         observed_finalized_height: u32,
     ) -> Result<()> {
         authenticated_deployment(registry, payload)?;
         payload.validate_job(&job)?;
+        if payload.relation.actor_statement_index().is_some() {
+            authorization_verifier
+                .verify_actor_authorization(payload)
+                .map_err(RepositoryError::Adapter)?;
+        }
         let operation = payload.relation.confirmed_operation().ok_or_else(|| {
             RepositoryError::Corruption(
                 "ordinary relation must use bounded asynchronous admit_typed".into(),
@@ -1059,7 +1488,7 @@ impl Repository {
         Ok(payload)
     }
 
-    pub fn proved_artifact(&self, job_id: Digest) -> Result<Vec<u8>> {
+    pub fn proved_artifact(&self, job_id: Digest) -> Result<ProvedArtifact> {
         let job = self
             .snapshot
             .finality
@@ -1068,19 +1497,32 @@ impl Repository {
         let digest = job
             .proof_digest
             .ok_or_else(|| RepositoryError::Corruption("proof digest is missing".into()))?;
-        self.load_checked(SidecarKind::Proof, digest, MAX_PROOF_BYTES)
+        let bytes = self.load_checked(SidecarKind::Proof, digest, MAX_PROVED_ARTIFACT_BYTES)?;
+        let artifact = ProvedArtifact::decode(&bytes)?;
+        artifact.validate_job(job)?;
+        let payload = self.typed_payload(job_id)?;
+        artifact.validate_payload(&payload)?;
+        Ok(artifact)
     }
 
     pub fn record_proved(
         &mut self,
         job_id: Digest,
         fence: &ProvingFence,
-        proof: &[u8],
+        proof: &ProvedArtifact,
         now: u64,
     ) -> Result<Digest> {
-        validate_len(proof, MAX_PROOF_BYTES, "Varuna proof")?;
-        let digest = proof_digest(proof);
-        self.store_sidecar(SidecarKind::Proof, digest, proof)?;
+        let job = self
+            .snapshot
+            .finality
+            .job(job_id)
+            .ok_or(FinalityError::UnknownJob)?;
+        proof.validate_job(job)?;
+        let payload = self.typed_payload(job_id)?;
+        proof.validate_payload(&payload)?;
+        let bytes = proof.encode()?;
+        let digest = proof_digest(&bytes);
+        self.store_sidecar(SidecarKind::Proof, digest, &bytes)?;
         let mut candidate = self.snapshot.clone();
         candidate
             .finality
@@ -1202,19 +1644,13 @@ impl Repository {
     pub fn reconcile_finalized(
         &mut self,
         job_id: Digest,
-        observed_transaction_id: &str,
-        finalized_block_height: u32,
-        observed_head: AleoTableHead,
+        observation: &AleoFinalityObservation,
         now: u64,
     ) -> Result<ReconcileOutcome> {
         let mut candidate = self.snapshot.clone();
-        let outcome = candidate.finality.reconcile_finalized(
-            job_id,
-            observed_transaction_id,
-            finalized_block_height,
-            observed_head,
-            now,
-        )?;
+        let outcome = candidate
+            .finality
+            .reconcile_finalized(job_id, observation, now)?;
         self.commit(candidate)?;
         Ok(outcome)
     }
@@ -1360,7 +1796,7 @@ pub fn payload_digest(bytes: &[u8]) -> Digest {
 }
 
 pub fn proof_digest(bytes: &[u8]) -> Digest {
-    domain_digest(b"zgame.aleo.async.proof.v1", bytes)
+    domain_digest(b"zgame.aleo.async.proved-artifact.v1", bytes)
 }
 
 pub fn transaction_digest(bytes: &[u8]) -> Digest {
@@ -1433,6 +1869,32 @@ mod tests {
         }
     }
 
+    struct StructuralAuthorizationVerifier;
+
+    impl ActorAuthorizationVerifier for StructuralAuthorizationVerifier {
+        fn verify_actor_authorization(
+            &self,
+            payload: &ProvingPayload,
+        ) -> std::result::Result<(), String> {
+            payload
+                .actor_authorization
+                .as_ref()
+                .map(|_| ())
+                .ok_or_else(|| "missing actor authorization".into())
+        }
+    }
+
+    struct RejectAuthorizationVerifier;
+
+    impl ActorAuthorizationVerifier for RejectAuthorizationVerifier {
+        fn verify_actor_authorization(
+            &self,
+            _payload: &ProvingPayload,
+        ) -> std::result::Result<(), String> {
+            Err("invalid one-shot actor signature".into())
+        }
+    }
+
     fn registry(payload: &ProvingPayload) -> TestRegistry {
         TestRegistry(AuthenticatedRelationDeployment {
             relation: payload.relation,
@@ -1443,6 +1905,8 @@ mod tests {
             effect_kind: payload.relation.effect_kind(),
             authority_policy: payload.relation.authority_policy(),
             finality_policy: payload.relation.finality_policy(),
+            actor_statement_index: payload.relation.actor_statement_index(),
+            execution_argument_kinds: payload.relation.execution_argument_kinds().to_vec(),
             artifact_digest: d(90),
         })
     }
@@ -1504,7 +1968,27 @@ mod tests {
             proof_digest: None,
             aleo_transaction_id: None,
             finalized_block_height: None,
+            finalized_block_hash: None,
+            finalized_state_root: None,
+            finalized_confirmation_depth: None,
+            finalized_execution_status: None,
             error: None,
+        }
+    }
+
+    fn observation(
+        transaction_id: &str,
+        height: u32,
+        head: AleoTableHead,
+    ) -> AleoFinalityObservation {
+        AleoFinalityObservation {
+            transaction_id: transaction_id.into(),
+            block_height: height,
+            block_hash: d(98),
+            state_root: d(99),
+            confirmation_depth: 3,
+            execution_status: aleo_finality::AleoExecutionStatus::Accepted,
+            table_head: Some(head),
         }
     }
 
@@ -1526,12 +2010,22 @@ mod tests {
             manifest_digest,
             public_input_count: relation.overlay_public_input_count().unwrap(),
         });
+        let mut parent_statement = statement(&parent);
+        let actor_authorization = relation.actor_statement_index().map(|index| {
+            parent_statement.fields[usize::from(index)] = d(88);
+            ActorAuthorization {
+                address: "aleo1testactor".into(),
+                address_field: d(88),
+                signature: "sign1testactorsignature".into(),
+            }
+        });
         ProvingPayload::new(
             relation,
             parent.clone(),
             overlay.clone(),
-            statement(&parent),
+            parent_statement,
             overlay.as_ref().map(statement),
+            actor_authorization,
             pre,
             post,
             1,
@@ -1560,24 +2054,61 @@ mod tests {
         ))
     }
 
+    fn strict_config() -> FinalityConfig {
+        FinalityConfig {
+            max_unconfirmed_per_table: 1,
+            max_unconfirmed_global: 64,
+            max_proving_attempts: 8,
+        }
+    }
+
+    fn responsive_config() -> FinalityConfig {
+        FinalityConfig {
+            max_unconfirmed_per_table: 2,
+            max_unconfirmed_global: 64,
+            max_proving_attempts: 8,
+        }
+    }
+
     fn tentative_state(head: LogicalHead) -> TentativeStateArtifact {
         TentativeStateArtifact::new(1, head, b"aleo-native tentative poker state".to_vec()).unwrap()
+    }
+
+    fn proved(payload: &ProvingPayload, parent: &[u8], overlay: Option<&[u8]>) -> ProvedArtifact {
+        ProvedArtifact::new(payload, repeated_proof(parent), overlay.map(repeated_proof)).unwrap()
+    }
+
+    fn repeated_proof(seed: &[u8]) -> Vec<u8> {
+        assert!(!seed.is_empty());
+        seed.iter()
+            .copied()
+            .cycle()
+            .take(ALEO_VARUNA_PROOF_BYTES)
+            .collect()
     }
 
     #[test]
     fn sidecars_outbox_restart_and_exact_reconciliation_are_durable() {
         let root = temp_root("durable");
-        let payload = b"typed incremental relation payload";
-        let proof = b"varuna proof";
-        let transaction = b"exact deterministic signed Aleo transaction";
         let h0 = confirmed(20, 2, 90);
-        let transition = job(1, h0.logical, logical(21, 6), payload);
+        let typed = typed_payload(
+            RelationKind::CheckContinue,
+            h0.logical,
+            logical(21, 6),
+            d(21),
+            d(31),
+            None,
+        );
+        let payload = typed.encode().unwrap();
+        let proof = proved(&typed, b"varuna proof", None);
+        let transaction = b"exact deterministic signed Aleo transaction";
+        let transition = job(1, h0.logical, logical(21, 6), &payload);
         let expected = transition.expected_aleo_head.finalized_at(200).unwrap();
 
         let mut repository = Repository::open(&root).unwrap();
         repository.register_table(h0).unwrap();
         let state = tentative_state(transition.post_head);
-        repository.admit(transition, payload, &state).unwrap();
+        repository.admit(transition, &payload, &state).unwrap();
         assert_eq!(repository.tentative_state(d(1)).unwrap(), state);
         let (_, first_lease) = repository.claim_for_proving(d(1), d(71), 101, 30).unwrap();
         drop(repository);
@@ -1589,7 +2120,7 @@ mod tests {
         );
         assert_eq!(repository.tentative_state(d(1)).unwrap(), state);
         repository
-            .record_proved(d(1), &first_lease.fence, proof, 103)
+            .record_proved(d(1), &first_lease.fence, &proof, 103)
             .unwrap();
         let transaction_hash = repository
             .prepare_submission(d(1), "at1transition21".into(), transaction, 104)
@@ -1608,7 +2139,7 @@ mod tests {
         repository.record_submitted(d(1), 106).unwrap();
         assert_eq!(
             repository
-                .reconcile_finalized(d(1), "at1transition21", 200, expected, 107)
+                .reconcile_finalized(d(1), &observation("at1transition21", 200, expected), 107,)
                 .unwrap(),
             ReconcileOutcome::Finalized
         );
@@ -1623,15 +2154,71 @@ mod tests {
     }
 
     #[test]
+    fn persisted_finality_profile_cannot_change_implicitly_on_restart() {
+        let root = temp_root("persisted_finality_profile");
+        let repository = Repository::open_with_config(&root, strict_config()).unwrap();
+        assert_eq!(repository.finality().config(), strict_config());
+        drop(repository);
+
+        assert!(Repository::open_with_config(&root, responsive_config()).is_err());
+        let reopened = Repository::open_with_config(&root, strict_config()).unwrap();
+        assert_eq!(reopened.finality().config(), strict_config());
+        drop(reopened);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repository_reconfiguration_requires_a_drained_window() {
+        let root = temp_root("finality_reconfiguration");
+        let h0 = confirmed(20, 2, 90);
+        let payload = typed_payload(
+            RelationKind::CheckContinue,
+            h0.logical,
+            logical(21, 6),
+            d(21),
+            d(31),
+            None,
+        );
+        let bytes = payload.encode().unwrap();
+        let transition = job(1, h0.logical, logical(21, 6), &bytes);
+        let mut repository = Repository::open_with_config(&root, strict_config()).unwrap();
+        repository.register_table(h0).unwrap();
+        repository
+            .admit_typed(
+                transition,
+                &payload,
+                &tentative_state(payload.post_head),
+                &registry(&payload),
+                &StructuralAuthorizationVerifier,
+            )
+            .unwrap();
+        assert!(
+            repository
+                .reconfigure_finality(responsive_config())
+                .is_err()
+        );
+        drop(repository);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn repository_reclaims_expired_lease_and_rejects_stale_artifact() {
         let root = temp_root("lease_fence");
-        let payload = b"fenced proving payload";
         let h0 = confirmed(20, 2, 90);
-        let transition = job(1, h0.logical, logical(21, 6), payload);
+        let typed = typed_payload(
+            RelationKind::CheckContinue,
+            h0.logical,
+            logical(21, 6),
+            d(21),
+            d(31),
+            None,
+        );
+        let payload = typed.encode().unwrap();
+        let transition = job(1, h0.logical, logical(21, 6), &payload);
         let mut repository = Repository::open(&root).unwrap();
         repository.register_table(h0).unwrap();
         let state = tentative_state(transition.post_head);
-        repository.admit(transition, payload, &state).unwrap();
+        repository.admit(transition, &payload, &state).unwrap();
         let (_, first) = repository.claim_for_proving(d(1), d(71), 100, 10).unwrap();
         drop(repository);
 
@@ -1640,13 +2227,19 @@ mod tests {
         let (_, second) = repository.claim_for_proving(d(1), d(72), 111, 10).unwrap();
         assert!(
             repository
-                .record_proved(d(1), &first.fence, b"stale proof", 112)
+                .record_proved(
+                    d(1),
+                    &first.fence,
+                    &proved(&typed, b"stale proof", None),
+                    112,
+                )
                 .is_err()
         );
+        let current = proved(&typed, b"current proof", None);
         repository
-            .record_proved(d(1), &second.fence, b"current proof", 112)
+            .record_proved(d(1), &second.fence, &current, 112)
             .unwrap();
-        assert_eq!(repository.proved_artifact(d(1)).unwrap(), b"current proof");
+        assert_eq!(repository.proved_artifact(d(1)).unwrap(), current);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1700,7 +2293,13 @@ mod tests {
         repository.register_table(h0).unwrap();
         let state = tentative_state(transition.post_head);
         repository
-            .admit_typed(transition, &payload, &state, &registry(&payload))
+            .admit_typed(
+                transition,
+                &payload,
+                &state,
+                &registry(&payload),
+                &StructuralAuthorizationVerifier,
+            )
             .unwrap();
         assert_eq!(
             repository.next_typed_for_worker(
@@ -1740,6 +2339,7 @@ mod tests {
             None,
             statement(&bad_binding),
             None,
+            None,
             pre,
             post,
             1,
@@ -1752,6 +2352,7 @@ mod tests {
             bad_binding.clone(),
             None,
             statement(&bad_binding),
+            None,
             None,
             pre,
             post,
@@ -1774,12 +2375,173 @@ mod tests {
                 None,
                 wrong_statement,
                 None,
+                None,
                 pre,
                 post,
                 1,
                 vec![1],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_actor_authorization_is_rejected_before_durable_admission() {
+        let root = temp_root("invalid_actor_authorization");
+        let h0 = confirmed(20, 2, 90);
+        let pre = h0.logical;
+        let post = logical(21, 6);
+        let payload = typed_payload(RelationKind::CheckContinue, pre, post, d(21), d(31), None);
+        let bytes = payload.encode().unwrap();
+        let transition = job(1, pre, post, &bytes);
+        let mut repository = Repository::open(&root).unwrap();
+        repository.register_table(h0).unwrap();
+
+        assert!(
+            repository
+                .admit_typed(
+                    transition,
+                    &payload,
+                    &tentative_state(post),
+                    &registry(&payload),
+                    &RejectAuthorizationVerifier,
+                )
+                .is_err()
+        );
+        assert!(repository.finality().job(d(1)).is_none());
+        assert_eq!(
+            repository.finality().table(d(1)).unwrap().tentative_head,
+            pre
+        );
+        assert!(repository.tentative_state(d(1)).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn exact_execution_request_covers_every_relation_abi() {
+        let pre = logical(20, 2);
+        for (ordinal, relation) in [
+            RelationKind::CheckContinue,
+            RelationKind::CallContinue,
+            RelationKind::RaiseContinue,
+            RelationKind::BetContinue,
+            RelationKind::FoldContinue,
+            RelationKind::CheckRoundAdvance,
+            RelationKind::FoldUncontestedTerminal,
+            RelationKind::BettingTimeoutContinue,
+            RelationKind::BettingTimeoutTerminal,
+            RelationKind::NextHand,
+            RelationKind::ShowdownTerminal,
+            RelationKind::ShowdownReady,
+            RelationKind::ShowdownReadyRit,
+            RelationKind::ShowdownTerminalRit,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut post = logical(21, 6);
+            if relation == RelationKind::NextHand {
+                post.hand_id = pre.hand_id + 1;
+                post.call_seq = 0;
+            }
+            let circuit = d(21 + ordinal as u8);
+            let manifest = d(51 + ordinal as u8);
+            let overlay =
+                (relation == RelationKind::CheckRoundAdvance).then_some((d(91), manifest));
+            let payload = typed_payload(relation, pre, post, circuit, manifest, overlay);
+            let bytes = payload.encode().unwrap();
+            let mut transition = job(1, pre, post, &bytes);
+            transition.circuit_id = circuit;
+            transition.manifest_digest = manifest;
+            transition.overlay_circuit_id = overlay.map(|binding| binding.0);
+            transition.overlay_manifest_digest = overlay.map(|binding| binding.1);
+            transition.expected_aleo_head.circuit_id = circuit;
+            transition.expected_aleo_head.manifest_digest = manifest;
+            let artifact = proved(
+                &payload,
+                b"parent proof",
+                overlay.map(|_| b"overlay proof".as_slice()),
+            );
+            let deployment = registry(&payload).0;
+            let request =
+                AleoExecutionRequest::build(&transition, &payload, &artifact, &deployment).unwrap();
+            assert_eq!(request.relation, relation);
+            assert_eq!(
+                request.arguments.len(),
+                relation.execution_argument_kinds().len()
+            );
+            for (argument, kind) in request
+                .arguments
+                .iter()
+                .zip(relation.execution_argument_kinds())
+            {
+                assert!(matches!(
+                    (argument, kind),
+                    (
+                        AleoExecutionArgument::FieldArray(_),
+                        AleoExecutionArgumentKind::ParentStatement
+                            | AleoExecutionArgumentKind::OverlayStatement
+                    ) | (
+                        AleoExecutionArgument::Proof(_),
+                        AleoExecutionArgumentKind::ParentProof
+                            | AleoExecutionArgumentKind::OverlayProof
+                    ) | (
+                        AleoExecutionArgument::Address(_),
+                        AleoExecutionArgumentKind::ActorAddress
+                    ) | (
+                        AleoExecutionArgument::Signature(_),
+                        AleoExecutionArgumentKind::ActorSignature
+                    )
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn execution_request_rejects_missing_or_spliced_actor_authorization() {
+        let pre = logical(20, 2);
+        let post = logical(21, 6);
+        let payload = typed_payload(RelationKind::CheckContinue, pre, post, d(21), d(31), None);
+        let bytes = payload.encode().unwrap();
+        let transition = job(1, pre, post, &bytes);
+        let artifact = proved(&payload, b"parent proof", None);
+        let deployment = registry(&payload).0;
+        let mut missing = payload.clone();
+        missing.actor_authorization = None;
+        assert!(
+            AleoExecutionRequest::build(&transition, &missing, &artifact, &deployment).is_err()
+        );
+
+        let mut spliced = payload.clone();
+        spliced.actor_authorization = Some(ActorAuthorization {
+            address: "aleo1wrongactor".into(),
+            address_field: d(89),
+            signature: "sign1wrongactorsignature".into(),
+        });
+        assert!(
+            AleoExecutionRequest::build(&transition, &spliced, &artifact, &deployment).is_err()
+        );
+    }
+
+    #[test]
+    fn round_advance_proved_artifact_requires_two_bound_proofs() {
+        let pre = logical(20, 2);
+        let post = logical(21, 6);
+        let payload = typed_payload(
+            RelationKind::CheckRoundAdvance,
+            pre,
+            post,
+            d(21),
+            d(31),
+            Some((d(51), d(31))),
+        );
+        assert!(ProvedArtifact::new(&payload, b"parent proof".to_vec(), None).is_err());
+        let artifact = proved(&payload, b"parent proof", Some(b"overlay proof"));
+        assert_eq!(artifact.overlay_circuit_id, Some(d(51)));
+        assert_eq!(
+            artifact.overlay_proof,
+            Some(repeated_proof(b"overlay proof"))
         );
     }
 
@@ -1808,6 +2570,7 @@ mod tests {
                     &payload,
                     &tentative_state(post),
                     &registry(&payload),
+                    &StructuralAuthorizationVerifier,
                 )
                 .is_err()
         );
@@ -1821,6 +2584,7 @@ mod tests {
                     &payload,
                     &tentative_state(post),
                     &registry(&payload),
+                    &StructuralAuthorizationVerifier,
                     wrong,
                     101,
                 )
@@ -1832,6 +2596,7 @@ mod tests {
                 &payload,
                 &tentative_state(post),
                 &registry(&payload),
+                &StructuralAuthorizationVerifier,
                 h0,
                 101,
             )
@@ -1873,6 +2638,7 @@ mod tests {
                     &payload,
                     &tentative_state(post),
                     &registry(&payload),
+                    &StructuralAuthorizationVerifier,
                     h0,
                     100,
                 )
@@ -1884,6 +2650,7 @@ mod tests {
                 &payload,
                 &tentative_state(post),
                 &registry(&payload),
+                &StructuralAuthorizationVerifier,
                 h0,
                 101,
             )
@@ -1913,6 +2680,7 @@ mod tests {
                     &payload,
                     &tentative_state(transition.post_head),
                     &registry(&payload),
+                    &StructuralAuthorizationVerifier,
                 )
                 .is_err()
         );
@@ -1922,6 +2690,7 @@ mod tests {
                 &payload,
                 &tentative_state(transition.post_head),
                 &registry(&payload),
+                &StructuralAuthorizationVerifier,
                 h0,
                 101,
             )
@@ -1955,6 +2724,7 @@ mod tests {
                     &payload,
                     &tentative_state(transition.post_head),
                     &registry(&payload),
+                    &StructuralAuthorizationVerifier,
                 )
                 .is_err()
         );
@@ -1964,6 +2734,7 @@ mod tests {
                 &payload,
                 &tentative_state(transition.post_head),
                 &registry(&payload),
+                &StructuralAuthorizationVerifier,
                 h0,
                 101,
             )
@@ -2007,6 +2778,7 @@ mod tests {
                 &ready_payload,
                 &ready_state,
                 &registry(&ready_payload),
+                &StructuralAuthorizationVerifier,
             )
             .unwrap();
         assert!(
@@ -2016,6 +2788,7 @@ mod tests {
                     &terminal_payload,
                     &tentative_state(terminal_post),
                     &registry(&terminal_payload),
+                    &StructuralAuthorizationVerifier,
                     h0,
                     101,
                 )
@@ -2059,6 +2832,7 @@ mod tests {
                 &ready_payload,
                 &tentative_state(ready_post),
                 &registry(&ready_payload),
+                &StructuralAuthorizationVerifier,
             )
             .unwrap();
         assert!(
@@ -2068,6 +2842,7 @@ mod tests {
                     &terminal_payload,
                     &tentative_state(terminal_post),
                     &registry(&terminal_payload),
+                    &StructuralAuthorizationVerifier,
                     h0,
                     101,
                 )
@@ -2086,7 +2861,8 @@ mod tests {
 
     struct FakeProver {
         binding: WorkerBinding,
-        proof: Vec<u8>,
+        parent_proof: Vec<u8>,
+        overlay_proof: Option<Vec<u8>>,
     }
 
     impl RelationProver for FakeProver {
@@ -2096,23 +2872,34 @@ mod tests {
 
         fn prove(
             &mut self,
-            _payload: &ProvingPayload,
-        ) -> std::result::Result<Vec<u8>, ProvingFailure> {
-            Ok(self.proof.clone())
+            payload: &ProvingPayload,
+        ) -> std::result::Result<ProvedArtifact, ProvingFailure> {
+            ProvedArtifact::new(
+                payload,
+                self.parent_proof.clone(),
+                self.overlay_proof.clone(),
+            )
+            .map_err(|error| ProvingFailure::Permanent(error.to_string()))
         }
     }
 
-    struct FakeBuilder;
+    struct FakeSigner;
 
-    impl AleoTransactionBuilder for FakeBuilder {
-        fn build_signed(
+    impl AleoExecutionSigner for FakeSigner {
+        fn sign_exact(
             &mut self,
-            job: &ProofJob,
-            payload: &ProvingPayload,
-            proof: &[u8],
+            request: &AleoExecutionRequest,
         ) -> std::result::Result<SignedTransaction, String> {
-            if payload.pre_head != job.pre_head || proof != b"typed varuna proof" {
-                return Err("builder received a spliced artifact".into());
+            if request.program != "zgame_poker_betting_v1.aleo"
+                || request.function != "test_relation"
+                || request.arguments.len() != 4
+                || request.arguments[1]
+                    != AleoExecutionArgument::Proof(repeated_proof(b"typed varuna proof"))
+                || request.arguments[2]
+                    != AleoExecutionArgument::Signature("sign1testactorsignature".into())
+                || request.arguments[3] != AleoExecutionArgument::Address("aleo1testactor".into())
+            {
+                return Err("signer received a non-canonical execution request".into());
             }
             Ok(SignedTransaction {
                 transaction_id: "at1typedtransition".into(),
@@ -2123,7 +2910,7 @@ mod tests {
 
     struct FakeRpc {
         expected_transaction: Vec<u8>,
-        observation: Option<(u32, AleoTableHead)>,
+        observation: Option<AleoFinalityObservation>,
         broadcasts: u32,
     }
 
@@ -2140,11 +2927,11 @@ mod tests {
             &mut self,
             transaction_id: &str,
             _table_id: Digest,
-        ) -> std::result::Result<Option<(u32, AleoTableHead)>, String> {
+        ) -> std::result::Result<Option<AleoFinalityObservation>, String> {
             if transaction_id != "at1typedtransition" {
                 return Err("wrong transaction ID".into());
             }
-            Ok(self.observation)
+            Ok(self.observation.clone())
         }
     }
 
@@ -2178,11 +2965,18 @@ mod tests {
         repository.register_table(h0).unwrap();
         let state = tentative_state(transition.post_head);
         repository
-            .admit_typed(transition, &payload, &state, &registry(&payload))
+            .admit_typed(
+                transition,
+                &payload,
+                &state,
+                &registry(&payload),
+                &StructuralAuthorizationVerifier,
+            )
             .unwrap();
         let mut prover = FakeProver {
             binding,
-            proof: b"typed varuna proof".to_vec(),
+            parent_proof: repeated_proof(b"typed varuna proof"),
+            overlay_proof: None,
         };
         assert_eq!(
             repository
@@ -2192,14 +2986,14 @@ mod tests {
         );
         assert_eq!(
             repository
-                .prepare_next_submission(d(1), &mut FakeBuilder, &registry(&payload), 102)
+                .prepare_next_submission(d(1), &mut FakeSigner, &registry(&payload), 102)
                 .unwrap(),
             Some(d(1))
         );
         let exact = b"exact typed signed transaction".to_vec();
         let mut rpc = FakeRpc {
             expected_transaction: exact,
-            observation: Some((200, expected)),
+            observation: Some(observation("at1typedtransition", 200, expected)),
             broadcasts: 0,
         };
         repository.broadcast_prepared(d(1), &mut rpc, 103).unwrap();

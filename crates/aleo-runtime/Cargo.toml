@@ -1,0 +1,17 @@
+[package]
+name = "aleo-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Concrete snarkVM execution adapter for authenticated Aleo Varuna requests"
+
+[dependencies]
+aleo-coordinator = { path = "../aleo-coordinator" }
+aleo-finality = { path = "../aleo-finality" }
+snarkvm-console.workspace = true
+snarkvm-ledger-store.workspace = true
+snarkvm-synthesizer.workspace = true
+snarkvm-synthesizer-program.workspace = true
+snarkvm-utilities.workspace = true
+thiserror.workspace = true
+indexmap.workspace = true

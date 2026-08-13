@@ -13,8 +13,8 @@ use std::{
 };
 
 use aleo_coordinator::{
-    AuthenticatedRelationDeployment, AuthorityPolicy, DeploymentRegistry, EffectKind,
-    FinalityPolicy, RelationBinding, RelationKind,
+    AleoExecutionArgumentKind, AuthenticatedRelationDeployment, AuthorityPolicy,
+    DeploymentRegistry, EffectKind, FinalityPolicy, RelationBinding, RelationKind,
 };
 use aleo_finality::Digest;
 use aleo_varuna::{
@@ -40,7 +40,7 @@ use snarkvm_console::{
 };
 use thiserror::Error;
 
-pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u16 = 1;
+pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u16 = 3;
 pub const DEPLOYMENT_NETWORK: &str = "mainnet-v0";
 pub const BETTING_PROGRAM: &str = "zgame_poker_betting_v1.aleo";
 pub const STATE_PROGRAM: &str = "zgame_poker_state_v1.aleo";
@@ -48,8 +48,8 @@ pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const MAX_PROVING_KEY_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_VERIFYING_KEY_BYTES: usize = 4 * 1024 * 1024;
 
-const ARTIFACT_DIGEST_DOMAIN: &[u8] = b"zgame.aleo.deployment.artifact.v1";
-const MANIFEST_DIGEST_DOMAIN: &str = "zgame.aleo.deployment.relation-manifest.v1";
+const ARTIFACT_DIGEST_DOMAIN: &[u8] = b"zgame.aleo.deployment.artifact.v3";
+const MANIFEST_DIGEST_DOMAIN: &str = "zgame.aleo.deployment.relation-manifest.v3";
 
 #[derive(Debug, Error)]
 pub enum DeploymentError {
@@ -79,6 +79,8 @@ pub struct RelationSpec {
     pub effect_kind: EffectKind,
     pub authority_policy: AuthorityPolicy,
     pub finality_policy: FinalityPolicy,
+    pub actor_statement_index: Option<u16>,
+    pub leo_argument_kinds: &'static [LeoArgumentKind],
     pub artifact_stem: &'static str,
 }
 
@@ -91,6 +93,24 @@ pub struct OverlaySpec {
 }
 
 pub fn relation_specs() -> &'static [RelationSpec] {
+    const ACTOR_ARGS: &[LeoArgumentKind] = &[
+        LeoArgumentKind::ParentStatement,
+        LeoArgumentKind::ParentProof,
+        LeoArgumentKind::ActorSignature,
+        LeoArgumentKind::ActorAddress,
+    ];
+    const PERMISSIONLESS_ARGS: &[LeoArgumentKind] = &[
+        LeoArgumentKind::ParentStatement,
+        LeoArgumentKind::ParentProof,
+    ];
+    const ROUND_ADVANCE_ARGS: &[LeoArgumentKind] = &[
+        LeoArgumentKind::ParentStatement,
+        LeoArgumentKind::ParentProof,
+        LeoArgumentKind::OverlayStatement,
+        LeoArgumentKind::OverlayProof,
+        LeoArgumentKind::ActorSignature,
+        LeoArgumentKind::ActorAddress,
+    ];
     const SPECS: &[RelationSpec] = &[
         RelationSpec {
             relation: RelationKind::CheckContinue,
@@ -103,6 +123,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             effect_kind: EffectKind::Continue,
             authority_policy: AuthorityPolicy::ActorSigner,
             finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: Some(15),
+            leo_argument_kinds: ACTOR_ARGS,
             artifact_stem: "check_continue_v1",
         },
         RelationSpec {
@@ -116,6 +138,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             effect_kind: EffectKind::Continue,
             authority_policy: AuthorityPolicy::ActorSigner,
             finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: Some(15),
+            leo_argument_kinds: ACTOR_ARGS,
             artifact_stem: "call_continue_v1",
         },
         RelationSpec {
@@ -129,6 +153,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             effect_kind: EffectKind::Continue,
             authority_policy: AuthorityPolicy::ActorSigner,
             finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: Some(15),
+            leo_argument_kinds: ACTOR_ARGS,
             artifact_stem: "raise_continue_v1",
         },
         RelationSpec {
@@ -142,6 +168,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             effect_kind: EffectKind::Continue,
             authority_policy: AuthorityPolicy::ActorSigner,
             finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: Some(15),
+            leo_argument_kinds: ACTOR_ARGS,
             artifact_stem: "bet_continue_v1",
         },
         RelationSpec {
@@ -155,6 +183,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             effect_kind: EffectKind::Continue,
             authority_policy: AuthorityPolicy::ActorSigner,
             finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: Some(15),
+            leo_argument_kinds: ACTOR_ARGS,
             artifact_stem: "fold_continue_v1",
         },
         RelationSpec {
@@ -173,6 +203,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             effect_kind: EffectKind::RoundAdvance,
             authority_policy: AuthorityPolicy::ActorSigner,
             finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: Some(15),
+            leo_argument_kinds: ROUND_ADVANCE_ARGS,
             artifact_stem: "check_round_advance_v1",
         },
         RelationSpec {
@@ -188,6 +220,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::ConfirmedOnly(
                 aleo_finality::ConfirmedOperation::TerminalSettlement,
             ),
+            actor_statement_index: Some(15),
+            leo_argument_kinds: ACTOR_ARGS,
             artifact_stem: "fold_uncontested_terminal_v1",
         },
         RelationSpec {
@@ -203,6 +237,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::ConfirmedOnly(
                 aleo_finality::ConfirmedOperation::Timeout,
             ),
+            actor_statement_index: None,
+            leo_argument_kinds: PERMISSIONLESS_ARGS,
             artifact_stem: "betting_timeout_continue_v1",
         },
         RelationSpec {
@@ -218,6 +254,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::ConfirmedOnly(
                 aleo_finality::ConfirmedOperation::Timeout,
             ),
+            actor_statement_index: None,
+            leo_argument_kinds: PERMISSIONLESS_ARGS,
             artifact_stem: "betting_timeout_terminal_v1",
         },
         RelationSpec {
@@ -233,6 +271,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::ConfirmedOnly(
                 aleo_finality::ConfirmedOperation::NextHand,
             ),
+            actor_statement_index: None,
+            leo_argument_kinds: PERMISSIONLESS_ARGS,
             artifact_stem: "next_hand_v2",
         },
         RelationSpec {
@@ -248,6 +288,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::ConfirmedOnly(
                 aleo_finality::ConfirmedOperation::TerminalSettlement,
             ),
+            actor_statement_index: None,
+            leo_argument_kinds: PERMISSIONLESS_ARGS,
             artifact_stem: "showdown_terminal_v1",
         },
         RelationSpec {
@@ -259,8 +301,10 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             leo_function: "apply_showdown_ready_v1",
             vk_mapping: "showdown_ready_vk",
             effect_kind: EffectKind::ShowdownReady,
-            authority_policy: AuthorityPolicy::ActorSigner,
+            authority_policy: AuthorityPolicy::Permissionless,
             finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: None,
+            leo_argument_kinds: PERMISSIONLESS_ARGS,
             artifact_stem: "showdown_ready_v1",
         },
         RelationSpec {
@@ -272,8 +316,10 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             leo_function: "apply_showdown_ready_rit_v1",
             vk_mapping: "showdown_ready_rit_vk",
             effect_kind: EffectKind::ShowdownReady,
-            authority_policy: AuthorityPolicy::ActorSigner,
+            authority_policy: AuthorityPolicy::Permissionless,
             finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: None,
+            leo_argument_kinds: PERMISSIONLESS_ARGS,
             artifact_stem: "showdown_ready_rit_v1",
         },
         RelationSpec {
@@ -289,6 +335,8 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::ConfirmedOnly(
                 aleo_finality::ConfirmedOperation::TerminalSettlement,
             ),
+            actor_statement_index: None,
+            leo_argument_kinds: PERMISSIONLESS_ARGS,
             artifact_stem: "showdown_terminal_rit_v1",
         },
     ];
@@ -313,14 +361,30 @@ pub struct ManifestRelation {
     pub leo_function: String,
     pub vk_mapping: String,
     pub overlay_vk_mapping: Option<String>,
+    pub proof_byte_len: u16,
+    pub overlay_proof_byte_len: Option<u16>,
     pub effect_kind: EffectKind,
     pub authority_policy: AuthorityPolicy,
     pub finality_policy: FinalityPolicy,
+    pub actor_statement_index: Option<u16>,
+    pub leo_argument_kinds: Vec<LeoArgumentKind>,
     pub proving_key: KeyArtifactRef,
     pub verifying_key: KeyArtifactRef,
     pub overlay_proving_key: Option<KeyArtifactRef>,
     pub overlay_verifying_key: Option<KeyArtifactRef>,
     pub manifest_digest: Digest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+pub enum LeoArgumentKind {
+    ParentStatement = 1,
+    ParentProof = 2,
+    OverlayStatement = 3,
+    OverlayProof = 4,
+    ActorAddress = 5,
+    ActorSignature = 6,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -458,6 +522,25 @@ impl AuthenticatedDeploymentRegistry {
                 effect_kind: relation.effect_kind,
                 authority_policy: relation.authority_policy,
                 finality_policy: relation.finality_policy,
+                actor_statement_index: relation.actor_statement_index,
+                execution_argument_kinds: relation
+                    .leo_argument_kinds
+                    .iter()
+                    .map(|kind| match kind {
+                        LeoArgumentKind::ParentStatement => {
+                            AleoExecutionArgumentKind::ParentStatement
+                        }
+                        LeoArgumentKind::ParentProof => AleoExecutionArgumentKind::ParentProof,
+                        LeoArgumentKind::OverlayStatement => {
+                            AleoExecutionArgumentKind::OverlayStatement
+                        }
+                        LeoArgumentKind::OverlayProof => AleoExecutionArgumentKind::OverlayProof,
+                        LeoArgumentKind::ActorAddress => AleoExecutionArgumentKind::ActorAddress,
+                        LeoArgumentKind::ActorSignature => {
+                            AleoExecutionArgumentKind::ActorSignature
+                        }
+                    })
+                    .collect(),
                 artifact_digest,
             };
             deployment
@@ -576,9 +659,15 @@ fn build_relation(spec: &RelationSpec, keys_root: &Path) -> Result<ManifestRelat
         leo_function: spec.leo_function.into(),
         vk_mapping: spec.vk_mapping.into(),
         overlay_vk_mapping,
+        proof_byte_len: aleo_coordinator::ALEO_VARUNA_PROOF_BYTES as u16,
+        overlay_proof_byte_len: spec
+            .overlay
+            .map(|_| aleo_coordinator::ALEO_VARUNA_PROOF_BYTES as u16),
         effect_kind: spec.effect_kind,
         authority_policy: spec.authority_policy,
         finality_policy: spec.finality_policy,
+        actor_statement_index: spec.actor_statement_index,
+        leo_argument_kinds: spec.leo_argument_kinds.to_vec(),
         proving_key,
         verifying_key,
         overlay_proving_key,
@@ -608,9 +697,16 @@ fn validate_relation_metadata(relation: &ManifestRelation) -> Result<()> {
         || relation.leo_function != spec.leo_function
         || relation.vk_mapping != spec.vk_mapping
         || relation.overlay_vk_mapping.as_deref() != spec.overlay.map(|overlay| overlay.vk_mapping)
+        || relation.proof_byte_len != aleo_coordinator::ALEO_VARUNA_PROOF_BYTES as u16
+        || relation.overlay_proof_byte_len
+            != spec
+                .overlay
+                .map(|_| aleo_coordinator::ALEO_VARUNA_PROOF_BYTES as u16)
         || relation.effect_kind != spec.effect_kind
         || relation.authority_policy != spec.authority_policy
         || relation.finality_policy != spec.finality_policy
+        || relation.actor_statement_index != spec.actor_statement_index
+        || relation.leo_argument_kinds != spec.leo_argument_kinds
         || relation.overlay_proving_key.is_some() != spec.overlay.is_some()
         || relation.overlay_verifying_key.is_some() != spec.overlay.is_some()
         || relation.manifest_digest != relation_manifest_digest(relation)?
@@ -661,6 +757,8 @@ fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
             .as_deref()
             .map(ConsoleField::new_domain_separator)
             .unwrap_or_else(|| NativeField::from_u64(0)),
+        NativeField::from_u16(relation.proof_byte_len),
+        NativeField::from_u16(relation.overlay_proof_byte_len.unwrap_or(0)),
         NativeField::from_u8(relation.effect_kind as u8),
         NativeField::from_u8(relation.authority_policy as u8),
         NativeField::from_u8(match relation.finality_policy {
@@ -671,7 +769,21 @@ fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
             FinalityPolicy::BoundedAsync => 0,
             FinalityPolicy::ConfirmedOnly(operation) => confirmed_operation_code(operation),
         }),
+        NativeField::from_u16(relation.actor_statement_index.unwrap_or(0)),
+        NativeField::from_u16(
+            relation
+                .leo_argument_kinds
+                .len()
+                .try_into()
+                .map_err(|_| DeploymentError::Invalid("too many Leo arguments".into()))?,
+        ),
     ];
+    fields.extend(
+        relation
+            .leo_argument_kinds
+            .iter()
+            .map(|kind| NativeField::from_u8(*kind as u8)),
+    );
     append_key_fields(&mut fields, &relation.proving_key);
     append_key_fields(&mut fields, &relation.verifying_key);
     append_optional_key_fields(&mut fields, relation.overlay_proving_key.as_ref());
@@ -902,6 +1014,70 @@ mod tests {
             assert_eq!(spec.effect_kind, spec.relation.effect_kind());
             assert_eq!(spec.authority_policy, spec.relation.authority_policy());
             assert_eq!(spec.finality_policy, spec.relation.finality_policy());
+            assert_eq!(
+                spec.actor_statement_index,
+                spec.relation.actor_statement_index()
+            );
+            let expected_kinds = spec
+                .relation
+                .execution_argument_kinds()
+                .iter()
+                .map(|kind| match kind {
+                    AleoExecutionArgumentKind::ParentStatement => LeoArgumentKind::ParentStatement,
+                    AleoExecutionArgumentKind::ParentProof => LeoArgumentKind::ParentProof,
+                    AleoExecutionArgumentKind::OverlayStatement => {
+                        LeoArgumentKind::OverlayStatement
+                    }
+                    AleoExecutionArgumentKind::OverlayProof => LeoArgumentKind::OverlayProof,
+                    AleoExecutionArgumentKind::ActorAddress => LeoArgumentKind::ActorAddress,
+                    AleoExecutionArgumentKind::ActorSignature => LeoArgumentKind::ActorSignature,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(spec.leo_argument_kinds, expected_kinds);
+            let function_body = betting_source
+                .split_once(&format!("function {}:", spec.leo_function))
+                .map(|(_, tail)| tail)
+                .and_then(|tail| tail.split_once("finalize ").map(|(body, _)| body))
+                .expect("compiled Leo function body");
+            let expected_inputs = spec.leo_argument_kinds.len();
+            assert_eq!(
+                function_body
+                    .lines()
+                    .filter(|line| line.trim_start().starts_with("input "))
+                    .count(),
+                expected_inputs,
+                "Leo execution argument count drift for {:?}",
+                spec.relation
+            );
+            for (index, kind) in spec.leo_argument_kinds.iter().enumerate() {
+                let fragment = match kind {
+                    LeoArgumentKind::ParentStatement => format!(
+                        "input r{index} as [field; {}u32].private;",
+                        spec.public_input_count + 1
+                    ),
+                    LeoArgumentKind::ParentProof | LeoArgumentKind::OverlayProof => {
+                        format!("input r{index} as [u8; 957u32].private;")
+                    }
+                    LeoArgumentKind::OverlayStatement => format!(
+                        "input r{index} as [field; {}u32].private;",
+                        spec.overlay
+                            .expect("overlay statement spec")
+                            .public_input_count
+                            + 1
+                    ),
+                    LeoArgumentKind::ActorAddress => {
+                        format!("input r{index} as address.private;")
+                    }
+                    LeoArgumentKind::ActorSignature => {
+                        format!("input r{index} as signature.private;")
+                    }
+                };
+                assert!(
+                    function_body.contains(&fragment),
+                    "Leo execution argument drift for {:?}: {fragment}",
+                    spec.relation
+                );
+            }
             assert!(
                 betting_source.contains(&format!("function {}:", spec.leo_function)),
                 "missing Leo function for {:?}",
@@ -955,7 +1131,12 @@ mod tests {
                 assert!(betting_source.contains(
                     "cast r0[2u32] r0[3u32] r0[4u32] r0[5u32] r0[6u32] r0[7u32] r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r0[13u32] 0field"
                 ));
-                assert!(state_source.contains("ternary r9 0field r0.authority into r20;"));
+                assert!(state_source.contains("assert.eq r5.authority_kind 3u8;"));
+                assert!(state_source.contains("assert.eq r0.authority 0field;"));
+                assert!(
+                    state_source
+                        .contains("async commit_showdown_terminal_v1 r0 r1 self.caller into r2;")
+                );
             }
             if let Some(overlay) = spec.overlay {
                 assert!(betting_source.contains(&format!("mapping {}:", overlay.vk_mapping)));
@@ -1029,15 +1210,15 @@ mod tests {
             | RelationKind::FoldContinue
             | RelationKind::BetContinue
             | RelationKind::RaiseContinue
-            | RelationKind::FoldUncontestedTerminal
-            | RelationKind::ShowdownReady
-            | RelationKind::ShowdownReadyRit => 6,
-            RelationKind::CheckRoundAdvance => 8,
+            | RelationKind::FoldUncontestedTerminal => 8,
+            RelationKind::CheckRoundAdvance => 10,
             RelationKind::BettingTimeoutContinue
             | RelationKind::BettingTimeoutTerminal
             | RelationKind::NextHand
             | RelationKind::ShowdownTerminal
-            | RelationKind::ShowdownTerminalRit => 4,
+            | RelationKind::ShowdownTerminalRit
+            | RelationKind::ShowdownReady
+            | RelationKind::ShowdownReadyRit => 4,
         }
     }
 
@@ -1049,13 +1230,13 @@ mod tests {
             | RelationKind::CallContinue
             | RelationKind::RaiseContinue
             | RelationKind::BetContinue
-            | RelationKind::FoldContinue => 5,
-            RelationKind::CheckRoundAdvance
-            | RelationKind::FoldUncontestedTerminal
+            | RelationKind::FoldContinue => 4,
+            RelationKind::CheckRoundAdvance => 5,
+            RelationKind::FoldUncontestedTerminal
             | RelationKind::ShowdownTerminal
             | RelationKind::ShowdownTerminalRit
             | RelationKind::ShowdownReady
-            | RelationKind::ShowdownReadyRit => 6,
+            | RelationKind::ShowdownReadyRit => 5,
         }
     }
 }

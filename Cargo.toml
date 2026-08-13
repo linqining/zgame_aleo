@@ -5,6 +5,7 @@ members = [
     "crates/aleo-varuna",
     "crates/aleo-coordinator",
     "crates/aleo-deployment",
+    "crates/aleo-runtime",
 ]
 
 [workspace.package]
@@ -17,4 +18,9 @@ borsh = { version = "1.5", features = ["derive"] }
 thiserror = "2"
 snarkvm-circuit = "=4.7.3"
 snarkvm-console = "=4.7.3"
+snarkvm-ledger-store = { version = "=4.7.3", features = ["history"] }
+snarkvm-synthesizer = { version = "=4.7.3", features = ["history"] }
+snarkvm-synthesizer-program = "=4.7.3"
+snarkvm-utilities = "=4.7.3"
 blake2 = "0.10"
+indexmap = "2"
