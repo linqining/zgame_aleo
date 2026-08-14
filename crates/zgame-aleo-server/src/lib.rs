@@ -48,7 +48,7 @@ use aleo_varuna::{
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -1624,10 +1624,16 @@ impl IntoResponse for ApiError {
 }
 
 pub fn router(config: &ServerConfig) -> Result<Router, ServerError> {
-    let origin = config
+    let origins = config
         .allowed_origin
-        .parse()
-        .map_err(|_| ServerError::AllowedOrigin(config.allowed_origin.clone()))?;
+        .split(',')
+        .map(str::trim)
+        .map(|origin| {
+            origin
+                .parse::<HeaderValue>()
+                .map_err(|_| ServerError::AllowedOrigin(config.allowed_origin.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/aleo/auth/challenge", post(create_challenge))
@@ -1653,7 +1659,7 @@ pub fn router(config: &ServerConfig) -> Result<Router, ServerError> {
         .with_state(AppState::new(config)?)
         .layer(
             CorsLayer::new()
-                .allow_origin(AllowOrigin::exact(origin))
+                .allow_origin(AllowOrigin::list(origins))
                 .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
                 .allow_methods([Method::GET, Method::POST]),
         ))
@@ -3368,6 +3374,34 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cors_allows_each_configured_browser_origin() {
+        let mut server_config = config();
+        server_config.allowed_origin =
+            "https://secretpokers.com, https://www.secretpokers.com".into();
+        let app = router(&server_config).unwrap();
+
+        for origin in ["https://secretpokers.com", "https://www.secretpokers.com"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::options("/api/aleo/auth/challenge")
+                        .header(header::ORIGIN, origin)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                origin
+            );
+        }
     }
 
     #[tokio::test]
