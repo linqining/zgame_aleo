@@ -1,0 +1,13 @@
+[package]
+name = "aleo-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aleo-native poker game state and relation preparation"
+
+[dependencies]
+aleo-coordinator = { path = "../aleo-coordinator" }
+aleo-finality = { path = "../aleo-finality" }
+aleo-varuna = { path = "../aleo-varuna" }
+snarkvm-console.workspace = true
+thiserror.workspace = true

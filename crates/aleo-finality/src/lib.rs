@@ -720,6 +720,31 @@ impl FinalityState {
         })
     }
 
+    /// Return one proof that can be submitted without skipping any table's
+    /// confirmed head. The ordering is deterministic because jobs are stored
+    /// in a `BTreeMap`; callers may use this to drive a single durable
+    /// submission worker without knowing the set of table IDs in advance.
+    pub fn next_submittable_any(&self) -> Option<&ProofJob> {
+        self.jobs.values().find(|job| {
+            self.tables
+                .get(&job.pre_head.table_id)
+                .is_some_and(|table| table.confirmed_head.logical == job.pre_head)
+                && job.status == ProofStatus::Proved
+                && job.proof_digest.is_some()
+        })
+    }
+
+    /// Snapshot job identities in one status for adapter workers. Returning
+    /// owned IDs prevents network or execution work from borrowing the
+    /// finality state across a long-running external operation.
+    pub fn job_ids_with_status(&self, status: ProofStatus) -> Vec<Digest> {
+        self.jobs
+            .values()
+            .filter(|job| job.status == status)
+            .map(|job| job.job_id)
+            .collect()
+    }
+
     pub fn record_prepared(&mut self, job_id: Digest, now: u64) -> Result<()> {
         let pre_head = self
             .jobs
@@ -1044,6 +1069,12 @@ impl FinalityState {
             unresolved_jobs,
             frozen_reason: table.frozen_reason.clone(),
         })
+    }
+
+    pub fn job_for_post_head(&self, table_id: Digest, post_head: LogicalHead) -> Option<&ProofJob> {
+        self.jobs
+            .values()
+            .find(|job| job.post_head.table_id == table_id && job.post_head == post_head)
     }
 
     pub fn table_unconfirmed_count(&self, table_id: Digest) -> u32 {

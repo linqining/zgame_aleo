@@ -6,6 +6,11 @@ members = [
     "crates/aleo-coordinator",
     "crates/aleo-deployment",
     "crates/aleo-runtime",
+    "crates/aleo-game",
+    "crates/aleo-service",
+    "crates/aleo-prover",
+    "crates/aleo-mental-poker",
+    "crates/zgame-aleo-server",
 ]
 
 [workspace.package]
@@ -24,3 +29,18 @@ snarkvm-synthesizer-program = "=4.7.3"
 snarkvm-utilities = "=4.7.3"
 blake2 = "0.10"
 indexmap = "2"
+base64 = "0.22"
+axum = "0.7"
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+rand_core = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+sha3 = "0.10"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

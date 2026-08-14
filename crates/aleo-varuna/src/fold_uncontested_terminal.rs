@@ -205,6 +205,8 @@ pub(crate) fn closed_overlay_native(
 
 struct DerivedTerminal {
     post_global: BettingGlobal,
+    post_seats: [SeatOpening; MAX_SEATS],
+    post_lifecycle_value: TerminalLifecycle,
     pre_state: NativeField,
     post_state: NativeField,
     pre_lifecycle: NativeField,
@@ -219,9 +221,9 @@ struct DerivedTerminal {
     post_overlay: NativeField,
 }
 
-fn derive_terminal(
+fn derive_terminal_values(
     witness: &FoldUncontestedTerminalWitness,
-    circuit_id_domain: &str,
+    _circuit_id_domain: &str,
 ) -> Result<DerivedTerminal, String> {
     witness.pre_global.validate()?;
     witness
@@ -447,29 +449,12 @@ fn derive_terminal(
         settlement_commitment: settlement,
         custody_commitment: custody,
     };
-    if witness.post_lifecycle != expected_lifecycle {
-        return Err("terminal lifecycle differs from derived settlement".into());
-    }
     let pre_lifecycle = hash_lifecycle_native(&witness.pre_lifecycle, pre.seat_capacity)?;
-    let post_lifecycle = hash_terminal_lifecycle_native(&witness.post_lifecycle)?;
-    let transition = &witness.async_transition;
-    transition.validate()?;
-    if transition.circuit_id != ConsoleField::new_domain_separator(circuit_id_domain)
-        || transition.table_id != pre.table_id
-        || transition.hand_id != pre.hand_id
-        || transition.pre_call_seq != pre.call_seq
-        || transition.post_call_seq != post_global.call_seq
-        || transition.pre_state_root != pre_state
-        || transition.post_state_root != post_state
-        || transition.pre_lifecycle_root != pre_lifecycle
-        || transition.post_lifecycle_root != post_lifecycle
-        || transition.post_overlay_root != post_overlay
-        || transition.timeout_blocks != 1
-    {
-        return Err("terminal transition differs from its openings".into());
-    }
+    let post_lifecycle = hash_terminal_lifecycle_native(&expected_lifecycle)?;
     Ok(DerivedTerminal {
         post_global,
+        post_seats,
+        post_lifecycle_value: expected_lifecycle,
         pre_state,
         post_state,
         pre_lifecycle,
@@ -483,6 +468,86 @@ fn derive_terminal(
         settlement,
         post_overlay,
     })
+}
+
+fn derive_terminal(
+    witness: &FoldUncontestedTerminalWitness,
+    circuit_id_domain: &str,
+) -> Result<DerivedTerminal, String> {
+    let derived = derive_terminal_values(witness, circuit_id_domain)?;
+    if witness.post_lifecycle != derived.post_lifecycle_value {
+        return Err("terminal lifecycle differs from derived settlement".into());
+    }
+    let transition = &witness.async_transition;
+    transition.validate()?;
+    if transition.circuit_id != ConsoleField::new_domain_separator(circuit_id_domain)
+        || transition.table_id != witness.pre_global.table_id
+        || transition.hand_id != witness.pre_global.hand_id
+        || transition.pre_call_seq != witness.pre_global.call_seq
+        || transition.post_call_seq != derived.post_global.call_seq
+        || transition.pre_state_root != derived.pre_state
+        || transition.post_state_root != derived.post_state
+        || transition.pre_lifecycle_root != derived.pre_lifecycle
+        || transition.post_lifecycle_root != derived.post_lifecycle
+        || transition.post_overlay_root != derived.post_overlay
+        || transition.timeout_blocks != 1
+    {
+        return Err("terminal transition differs from its openings".into());
+    }
+    Ok(derived)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldUncontestedTerminalStateTransition {
+    pub post_global: BettingGlobal,
+    pub post_seats: [SeatOpening; MAX_SEATS],
+    pub post_lifecycle: TerminalLifecycle,
+    pub post_overlay_root: NativeField,
+}
+
+pub(crate) fn complete_terminal_like_witness(
+    witness: &mut FoldUncontestedTerminalWitness,
+    manifest_digest: NativeField,
+    circuit_id_domain: &str,
+) -> Result<FoldUncontestedTerminalStateTransition, String> {
+    if manifest_digest == NativeField::from_u64(0) {
+        return Err("terminal manifest digest is zero".into());
+    }
+    let derived = derive_terminal_values(witness, circuit_id_domain)?;
+    witness.post_lifecycle = derived.post_lifecycle_value;
+    witness.async_transition = AsyncTransition {
+        table_id: witness.pre_global.table_id,
+        hand_id: witness.pre_global.hand_id,
+        pre_call_seq: witness.pre_global.call_seq,
+        post_call_seq: derived.post_global.call_seq,
+        pre_state_root: derived.pre_state,
+        post_state_root: derived.post_state,
+        pre_lifecycle_root: derived.pre_lifecycle,
+        post_lifecycle_root: derived.post_lifecycle,
+        pre_overlay_root: witness.async_transition.pre_overlay_root,
+        post_overlay_root: derived.post_overlay,
+        timeout_blocks: 1,
+        circuit_id: ConsoleField::new_domain_separator(circuit_id_domain),
+        manifest_digest,
+    };
+    derive_terminal(witness, circuit_id_domain)?;
+    Ok(FoldUncontestedTerminalStateTransition {
+        post_global: derived.post_global,
+        post_seats: derived.post_seats,
+        post_lifecycle: derived.post_lifecycle_value,
+        post_overlay_root: derived.post_overlay,
+    })
+}
+
+pub fn complete_fold_uncontested_terminal_witness(
+    witness: &mut FoldUncontestedTerminalWitness,
+    manifest_digest: NativeField,
+) -> Result<FoldUncontestedTerminalStateTransition, String> {
+    complete_terminal_like_witness(
+        witness,
+        manifest_digest,
+        FOLD_UNCONTESTED_TERMINAL_CIRCUIT_ID_DOMAIN,
+    )
 }
 
 fn nullifier(

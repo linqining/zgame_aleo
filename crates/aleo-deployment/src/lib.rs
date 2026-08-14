@@ -10,6 +10,8 @@ use std::{
     fs::{self, File},
     io::{BufReader, Read},
     path::{Component, Path, PathBuf},
+    str::FromStr,
+    sync::OnceLock,
 };
 
 use aleo_coordinator::{
@@ -20,15 +22,17 @@ use aleo_finality::Digest;
 use aleo_varuna::{
     BET_CONTINUE_PUBLIC_INPUT_COUNT, BETTING_TIMEOUT_CONTINUE_PUBLIC_INPUT_COUNT,
     BETTING_TIMEOUT_TERMINAL_PUBLIC_INPUT_COUNT, CALL_CONTINUE_PUBLIC_INPUT_COUNT,
-    CHECK_CONTINUE_PUBLIC_INPUT_COUNT, CHECK_ROUND_ADVANCE_PUBLIC_INPUT_COUNT,
-    FOLD_CONTINUE_PUBLIC_INPUT_COUNT, FOLD_UNCONTESTED_TERMINAL_PUBLIC_INPUT_COUNT,
-    NEXT_HAND_PUBLIC_INPUT_COUNT, NativeField, RAISE_CONTINUE_PUBLIC_INPUT_COUNT,
+    CALL_ROUND_ADVANCE_PUBLIC_INPUT_COUNT, CHECK_CONTINUE_PUBLIC_INPUT_COUNT,
+    CHECK_ROUND_ADVANCE_PUBLIC_INPUT_COUNT, FOLD_CONTINUE_PUBLIC_INPUT_COUNT,
+    FOLD_UNCONTESTED_TERMINAL_PUBLIC_INPUT_COUNT, NEXT_HAND_PUBLIC_INPUT_COUNT, NativeField,
+    RAISE_CONTINUE_PUBLIC_INPUT_COUNT, REVEAL_COMPLETE_PUBLIC_INPUT_COUNT,
     ROUND_ADVANCE_OVERLAY_PUBLIC_INPUT_COUNT, SHOWDOWN_READY_PUBLIC_INPUT_COUNT,
     SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT, bet_continue_circuit_id,
     betting_timeout_continue_circuit_id, betting_timeout_terminal_circuit_id,
-    call_continue_circuit_id, check_continue_circuit_id, check_round_advance_circuit_id,
-    fold_continue_circuit_id, fold_uncontested_terminal_circuit_id, next_hand_circuit_id,
-    raise_continue_circuit_id, round_advance_overlay_circuit_id, showdown_ready_circuit_id,
+    call_continue_circuit_id, call_round_advance_circuit_id, call_round_advance_overlay_circuit_id,
+    check_continue_circuit_id, check_round_advance_circuit_id, fold_continue_circuit_id,
+    fold_uncontested_terminal_circuit_id, next_hand_circuit_id, raise_continue_circuit_id,
+    reveal_complete_circuit_id, round_advance_overlay_circuit_id, showdown_ready_circuit_id,
     showdown_ready_rit_circuit_id, showdown_terminal_circuit_id, showdown_terminal_rit_circuit_id,
 };
 use blake2::{Blake2b512, Digest as BlakeDigest};
@@ -38,18 +42,47 @@ use snarkvm_console::{
     prelude::{FromBytes, ToBytes},
     types::Field as ConsoleField,
 };
+use snarkvm_synthesizer_program::Program;
 use thiserror::Error;
 
-pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u16 = 3;
+pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u16 = 5;
 pub const DEPLOYMENT_NETWORK: &str = "mainnet-v0";
 pub const BETTING_PROGRAM: &str = "zgame_poker_betting_v1.aleo";
 pub const STATE_PROGRAM: &str = "zgame_poker_state_v1.aleo";
+pub const STATE_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_state_v1.aleo");
+pub const BETTING_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_betting_v1.aleo");
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-pub const MAX_PROVING_KEY_BYTES: usize = 512 * 1024 * 1024;
+// The fixed ShowdownTerminal proving keys are currently about 0.86-0.97 GB.
+// Keep a hard allocation bound while allowing every canonical production
+// relation to authenticate and load.
+pub const MAX_PROVING_KEY_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_VERIFYING_KEY_BYTES: usize = 4 * 1024 * 1024;
 
-const ARTIFACT_DIGEST_DOMAIN: &[u8] = b"zgame.aleo.deployment.artifact.v3";
-const MANIFEST_DIGEST_DOMAIN: &str = "zgame.aleo.deployment.relation-manifest.v3";
+const ARTIFACT_DIGEST_DOMAIN: &[u8] = b"zgame.aleo.deployment.artifact.v5";
+const PROGRAM_DIGEST_DOMAIN: &[u8] = b"zgame.aleo.deployment.program.v1";
+const MANIFEST_DIGEST_DOMAIN: &str = "zgame.aleo.deployment.relation-manifest.v5";
+
+/// Relations enabled by the current product worker and normal game flow.
+/// Timeout relations are intentionally excluded until their admission path can
+/// authenticate a finalized chain height as well as the exact confirmed head.
+pub const PRODUCT_RELATIONS: &[RelationKind] = &[
+    RelationKind::CheckContinue,
+    RelationKind::CallContinue,
+    RelationKind::RaiseContinue,
+    RelationKind::BetContinue,
+    RelationKind::FoldContinue,
+    RelationKind::CheckRoundAdvance,
+    RelationKind::CallRoundAdvance,
+    RelationKind::RevealComplete,
+    RelationKind::FoldUncontestedTerminal,
+    RelationKind::ShowdownReady,
+    RelationKind::ShowdownReadyRit,
+    RelationKind::ShowdownTerminal,
+    RelationKind::ShowdownTerminalRit,
+    RelationKind::NextHand,
+];
 
 #[derive(Debug, Error)]
 pub enum DeploymentError {
@@ -66,6 +99,64 @@ pub enum DeploymentError {
 }
 
 pub type Result<T> = std::result::Result<T, DeploymentError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalProgramArtifact {
+    pub program_id: String,
+    pub source: String,
+    pub digest: Digest,
+}
+
+static CANONICAL_PROGRAM_ARTIFACTS: OnceLock<
+    std::result::Result<[CanonicalProgramArtifact; 2], String>,
+> = OnceLock::new();
+
+/// Parses and canonicalizes the two AVM programs that define the product
+/// deployment. The betting program is required to import exactly the state
+/// kernel owned by this repository.
+pub fn canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 2]> {
+    CANONICAL_PROGRAM_ARTIFACTS
+        .get_or_init(|| build_canonical_program_artifacts().map_err(|error| error.to_string()))
+        .clone()
+        .map_err(DeploymentError::Invalid)
+}
+
+fn build_canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 2]> {
+    let state = canonical_program_artifact(STATE_PROGRAM, STATE_PROGRAM_SOURCE)?;
+    let betting = canonical_program_artifact(BETTING_PROGRAM, BETTING_PROGRAM_SOURCE)?;
+    let betting_program = Program::<MainnetV0>::from_str(&betting.source)
+        .map_err(|error| DeploymentError::Invalid(error.to_string()))?;
+    let imports = betting_program
+        .imports()
+        .keys()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    if imports != [STATE_PROGRAM.to_owned()] {
+        return Err(DeploymentError::Invalid(
+            "betting program must import exactly the canonical state program".into(),
+        ));
+    }
+    Ok([state, betting])
+}
+
+fn canonical_program_artifact(
+    expected_program_id: &str,
+    source: &str,
+) -> Result<CanonicalProgramArtifact> {
+    let program = Program::<MainnetV0>::from_str(source)
+        .map_err(|error| DeploymentError::Invalid(error.to_string()))?;
+    if program.id().to_string() != expected_program_id {
+        return Err(DeploymentError::Invalid(format!(
+            "embedded program ID differs from {expected_program_id}"
+        )));
+    }
+    let source = program.to_string();
+    Ok(CanonicalProgramArtifact {
+        program_id: expected_program_id.into(),
+        digest: domain_digest(PROGRAM_DIGEST_DOMAIN, source.as_bytes()),
+        source,
+    })
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RelationSpec {
@@ -195,7 +286,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
                 circuit_id: round_advance_overlay_circuit_id,
                 public_input_count: ROUND_ADVANCE_OVERLAY_PUBLIC_INPUT_COUNT as u16,
                 vk_mapping: "round_advance_overlay_vk",
-                artifact_stem: "round_advance_overlay_v1",
+                artifact_stem: "round_advance_overlay_v2",
             }),
             leo_program: BETTING_PROGRAM,
             leo_function: "apply_check_round_advance_v1",
@@ -205,7 +296,42 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::BoundedAsync,
             actor_statement_index: Some(15),
             leo_argument_kinds: ROUND_ADVANCE_ARGS,
-            artifact_stem: "check_round_advance_v1",
+            artifact_stem: "check_round_advance_v2",
+        },
+        RelationSpec {
+            relation: RelationKind::CallRoundAdvance,
+            circuit_id: call_round_advance_circuit_id,
+            public_input_count: CALL_ROUND_ADVANCE_PUBLIC_INPUT_COUNT as u16,
+            overlay: Some(OverlaySpec {
+                circuit_id: call_round_advance_overlay_circuit_id,
+                public_input_count: ROUND_ADVANCE_OVERLAY_PUBLIC_INPUT_COUNT as u16,
+                vk_mapping: "call_round_advance_overlay_vk",
+                artifact_stem: "call_round_advance_overlay_v2",
+            }),
+            leo_program: BETTING_PROGRAM,
+            leo_function: "apply_call_round_advance_v1",
+            vk_mapping: "call_round_advance_vk",
+            effect_kind: EffectKind::RoundAdvance,
+            authority_policy: AuthorityPolicy::ActorSigner,
+            finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: Some(15),
+            leo_argument_kinds: ROUND_ADVANCE_ARGS,
+            artifact_stem: "call_round_advance_v2",
+        },
+        RelationSpec {
+            relation: RelationKind::RevealComplete,
+            circuit_id: reveal_complete_circuit_id,
+            public_input_count: REVEAL_COMPLETE_PUBLIC_INPUT_COUNT as u16,
+            overlay: None,
+            leo_program: BETTING_PROGRAM,
+            leo_function: "apply_reveal_complete_v1",
+            vk_mapping: "reveal_complete_vk",
+            effect_kind: EffectKind::Continue,
+            authority_policy: AuthorityPolicy::Permissionless,
+            finality_policy: FinalityPolicy::BoundedAsync,
+            actor_statement_index: None,
+            leo_argument_kinds: PERMISSIONLESS_ARGS,
+            artifact_stem: "reveal_complete_v1",
         },
         RelationSpec {
             relation: RelationKind::FoldUncontestedTerminal,
@@ -273,7 +399,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             ),
             actor_statement_index: None,
             leo_argument_kinds: PERMISSIONLESS_ARGS,
-            artifact_stem: "next_hand_v2",
+            artifact_stem: "next_hand_v3",
         },
         RelationSpec {
             relation: RelationKind::ShowdownTerminal,
@@ -305,7 +431,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::BoundedAsync,
             actor_statement_index: None,
             leo_argument_kinds: PERMISSIONLESS_ARGS,
-            artifact_stem: "showdown_ready_v1",
+            artifact_stem: "showdown_ready_v3",
         },
         RelationSpec {
             relation: RelationKind::ShowdownReadyRit,
@@ -320,7 +446,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             finality_policy: FinalityPolicy::BoundedAsync,
             actor_statement_index: None,
             leo_argument_kinds: PERMISSIONLESS_ARGS,
-            artifact_stem: "showdown_ready_rit_v1",
+            artifact_stem: "showdown_ready_rit_v3",
         },
         RelationSpec {
             relation: RelationKind::ShowdownTerminalRit,
@@ -392,7 +518,9 @@ pub struct AleoDeploymentManifest {
     pub schema_version: u16,
     pub network: String,
     pub state_program: String,
+    pub state_program_digest: Digest,
     pub betting_program: String,
+    pub betting_program_digest: Digest,
     pub relations: Vec<ManifestRelation>,
 }
 
@@ -413,16 +541,45 @@ pub struct AuthenticatedKeyArtifact {
 
 impl AleoDeploymentManifest {
     pub fn from_key_directory(keys_root: impl AsRef<Path>) -> Result<Self> {
+        Self::from_key_directory_for_relations(
+            keys_root,
+            relation_specs().iter().map(|spec| spec.relation),
+        )
+    }
+
+    pub fn from_product_key_directory(keys_root: impl AsRef<Path>) -> Result<Self> {
+        Self::from_key_directory_for_relations(keys_root, PRODUCT_RELATIONS.iter().copied())
+    }
+
+    pub fn from_key_directory_for_relations(
+        keys_root: impl AsRef<Path>,
+        selected: impl IntoIterator<Item = RelationKind>,
+    ) -> Result<Self> {
         let keys_root = keys_root.as_ref();
-        let mut relations = Vec::with_capacity(relation_specs().len());
-        for spec in relation_specs() {
+        let mut selected = selected.into_iter().collect::<Vec<_>>();
+        selected.sort();
+        selected.dedup();
+        if selected.is_empty() {
+            return Err(DeploymentError::Invalid(
+                "deployment must contain at least one relation".into(),
+            ));
+        }
+        let [state_program, betting_program] = canonical_program_artifacts()?;
+        let mut relations = Vec::with_capacity(selected.len());
+        for relation in selected {
+            let spec = relation_specs()
+                .iter()
+                .find(|spec| spec.relation == relation)
+                .ok_or(DeploymentError::UnknownRelation(relation))?;
             relations.push(build_relation(spec, keys_root)?);
         }
         let manifest = Self {
             schema_version: DEPLOYMENT_MANIFEST_SCHEMA_VERSION,
             network: DEPLOYMENT_NETWORK.into(),
             state_program: STATE_PROGRAM.into(),
+            state_program_digest: state_program.digest,
             betting_program: BETTING_PROGRAM.into(),
+            betting_program_digest: betting_program.digest,
             relations,
         };
         manifest.validate_shape()?;
@@ -441,16 +598,32 @@ impl AleoDeploymentManifest {
         Ok(bytes)
     }
 
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(DeploymentError::Invalid(
+                "deployment manifest byte length is invalid".into(),
+            ));
+        }
+        let manifest = Self::try_from_slice(bytes)
+            .map_err(|error| DeploymentError::Encoding(error.to_string()))?;
+        manifest.validate_shape()?;
+        Ok(manifest)
+    }
+
     pub fn artifact_digest(&self) -> Result<Digest> {
         Ok(domain_digest(ARTIFACT_DIGEST_DOMAIN, &self.encode()?))
     }
 
     fn validate_shape(&self) -> Result<()> {
+        let [state_program, betting_program] = canonical_program_artifacts()?;
         if self.schema_version != DEPLOYMENT_MANIFEST_SCHEMA_VERSION
             || self.network != DEPLOYMENT_NETWORK
             || self.state_program != STATE_PROGRAM
+            || self.state_program_digest != state_program.digest
             || self.betting_program != BETTING_PROGRAM
-            || self.relations.len() != relation_specs().len()
+            || self.betting_program_digest != betting_program.digest
+            || self.relations.is_empty()
+            || self.relations.len() > relation_specs().len()
         {
             return Err(DeploymentError::Invalid(
                 "deployment header or relation count is not canonical".into(),
@@ -487,9 +660,7 @@ impl AuthenticatedDeploymentRegistry {
                 path: PathBuf::from("deployment-manifest"),
             });
         }
-        let manifest = AleoDeploymentManifest::try_from_slice(&bytes)
-            .map_err(|error| DeploymentError::Encoding(error.to_string()))?;
-        manifest.validate_shape()?;
+        let manifest = AleoDeploymentManifest::decode(&bytes)?;
         let keys_root = keys_root.as_ref().canonicalize()?;
         let mut relations = BTreeMap::new();
         for relation in &manifest.relations {
@@ -737,6 +908,7 @@ fn validate_relation_metadata(relation: &ManifestRelation) -> Result<()> {
 }
 
 fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
+    let [state_program, betting_program] = canonical_program_artifacts()?;
     let mut fields = vec![
         ConsoleField::<MainnetV0>::new_domain_separator(MANIFEST_DIGEST_DOMAIN),
         NativeField::from_u16(DEPLOYMENT_MANIFEST_SCHEMA_VERSION),
@@ -778,6 +950,8 @@ fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
                 .map_err(|_| DeploymentError::Invalid("too many Leo arguments".into()))?,
         ),
     ];
+    append_digest_fields(&mut fields, &state_program.digest);
+    append_digest_fields(&mut fields, &betting_program.digest);
     fields.extend(
         relation
             .leo_argument_kinds
@@ -793,6 +967,14 @@ fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
     field_digest(digest)
 }
 
+fn append_digest_fields(fields: &mut Vec<NativeField>, digest: &Digest) {
+    for chunk in digest.chunks_exact(8) {
+        fields.push(NativeField::from_u64(u64::from_le_bytes(
+            chunk.try_into().expect("eight byte digest chunk"),
+        )));
+    }
+}
+
 fn confirmed_operation_code(operation: aleo_finality::ConfirmedOperation) -> u8 {
     match operation {
         aleo_finality::ConfirmedOperation::Timeout => 1,
@@ -806,11 +988,7 @@ fn confirmed_operation_code(operation: aleo_finality::ConfirmedOperation) -> u8 
 fn append_key_fields(fields: &mut Vec<NativeField>, key: &KeyArtifactRef) {
     fields.push(ConsoleField::new_domain_separator(&key.relative_path));
     fields.push(NativeField::from_u64(key.byte_len));
-    for chunk in key.digest.chunks_exact(8) {
-        fields.push(NativeField::from_u64(u64::from_le_bytes(
-            chunk.try_into().expect("eight byte digest chunk"),
-        )));
-    }
+    append_digest_fields(fields, &key.digest);
 }
 
 fn append_optional_key_fields(fields: &mut Vec<NativeField>, key: Option<&KeyArtifactRef>) {
@@ -995,13 +1173,43 @@ mod tests {
     }
 
     #[test]
+    fn canonical_program_bundle_is_parseable_ordered_and_digest_bound() {
+        let [state, betting] = canonical_program_artifacts().unwrap();
+        assert_eq!(state.program_id, STATE_PROGRAM);
+        assert_eq!(betting.program_id, BETTING_PROGRAM);
+        assert_ne!(state.digest, [0; 32]);
+        assert_ne!(betting.digest, [0; 32]);
+        assert_ne!(state.digest, betting.digest);
+
+        let state_program = Program::<MainnetV0>::from_str(&state.source).unwrap();
+        let betting_program = Program::<MainnetV0>::from_str(&betting.source).unwrap();
+        assert!(state_program.imports().is_empty());
+        assert_eq!(
+            betting_program
+                .imports()
+                .keys()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [STATE_PROGRAM.to_owned()]
+        );
+
+        let root = temp_root("program-digest");
+        let keys = root.join("keys");
+        write_test_keys(&keys);
+        let manifest = AleoDeploymentManifest::from_product_key_directory(&keys).unwrap();
+        assert_eq!(manifest.state_program_digest, state.digest);
+        assert_eq!(manifest.betting_program_digest, betting.digest);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn compiled_specs_match_rust_and_leo_abi() {
         let betting_source = include_str!("../../aleo-varuna/leo/zgame_poker_betting_v1.aleo");
         let state_source = include_str!("../../aleo-varuna/leo/zgame_poker_state_v1.aleo");
         Program::<MainnetV0>::from_str(betting_source).expect("parse betting program");
         Program::<MainnetV0>::from_str(state_source).expect("parse state program");
 
-        assert_eq!(relation_specs().len(), 14);
+        assert_eq!(relation_specs().len(), 16);
         for spec in relation_specs() {
             assert_eq!(
                 spec.public_input_count,
@@ -1129,7 +1337,7 @@ mod tests {
                 RelationKind::ShowdownTerminal | RelationKind::ShowdownTerminalRit
             ) {
                 assert!(betting_source.contains(
-                    "cast r0[2u32] r0[3u32] r0[4u32] r0[5u32] r0[6u32] r0[7u32] r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r0[13u32] 0field"
+                    "cast r0[2u32] r0[3u32] r0[4u32] r2 r3 r4 r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r0[13u32] 0field r0[22u32] r0[23u32] r0[27u32] r5 r0[28u32] into r8 as zgame_poker_state_v1.aleo/terminal_head_effect_v1;"
                 ));
                 assert!(state_source.contains("assert.eq r5.authority_kind 3u8;"));
                 assert!(state_source.contains("assert.eq r0.authority 0field;"));
@@ -1181,6 +1389,26 @@ mod tests {
     }
 
     #[test]
+    fn product_manifest_excludes_unhosted_timeout_relations() {
+        let root = temp_root("product-subset");
+        let keys = root.join("keys");
+        write_test_keys(&keys);
+        let manifest = AleoDeploymentManifest::from_product_key_directory(&keys).unwrap();
+        assert_eq!(manifest.relations.len(), PRODUCT_RELATIONS.len());
+        assert!(manifest.relations.iter().all(|entry| {
+            PRODUCT_RELATIONS.contains(&entry.relation)
+                && !matches!(
+                    entry.relation,
+                    RelationKind::BettingTimeoutContinue | RelationKind::BettingTimeoutTerminal
+                )
+        }));
+        assert_eq!(
+            AleoDeploymentManifest::decode(&manifest.encode().unwrap()).unwrap(),
+            manifest
+        );
+    }
+
+    #[test]
     fn tampered_or_missing_key_never_authenticates() {
         let root = temp_root("tampered");
         let keys = root.join("keys");
@@ -1207,18 +1435,19 @@ mod tests {
         match relation {
             RelationKind::CheckContinue
             | RelationKind::CallContinue
-            | RelationKind::FoldContinue
-            | RelationKind::BetContinue
-            | RelationKind::RaiseContinue
-            | RelationKind::FoldUncontestedTerminal => 8,
-            RelationKind::CheckRoundAdvance => 10,
-            RelationKind::BettingTimeoutContinue
-            | RelationKind::BettingTimeoutTerminal
-            | RelationKind::NextHand
-            | RelationKind::ShowdownTerminal
+            | RelationKind::FoldContinue => 10,
+            RelationKind::BetContinue | RelationKind::RaiseContinue => 11,
+            RelationKind::CheckRoundAdvance => 15,
+            RelationKind::CallRoundAdvance => 14,
+            RelationKind::BettingTimeoutContinue => 6,
+            RelationKind::BettingTimeoutTerminal => 8,
+            RelationKind::NextHand => 10,
+            RelationKind::FoldUncontestedTerminal => 13,
+            RelationKind::RevealComplete => 7,
+            RelationKind::ShowdownTerminal
             | RelationKind::ShowdownTerminalRit
             | RelationKind::ShowdownReady
-            | RelationKind::ShowdownReadyRit => 4,
+            | RelationKind::ShowdownReadyRit => 9,
         }
     }
 
@@ -1231,12 +1460,13 @@ mod tests {
             | RelationKind::RaiseContinue
             | RelationKind::BetContinue
             | RelationKind::FoldContinue => 4,
-            RelationKind::CheckRoundAdvance => 5,
+            RelationKind::CheckRoundAdvance | RelationKind::CallRoundAdvance => 5,
             RelationKind::FoldUncontestedTerminal
             | RelationKind::ShowdownTerminal
             | RelationKind::ShowdownTerminalRit
             | RelationKind::ShowdownReady
             | RelationKind::ShowdownReadyRit => 5,
+            RelationKind::RevealComplete => 4,
         }
     }
 }

@@ -14,7 +14,7 @@ use std::{
 use aleo_finality::{
     AleoFinalityObservation, AleoTableHead, Config as FinalityConfig, ConfirmedOperation,
     DEFAULT_PROVING_LEASE_SECONDS, Digest, FinalityError, FinalityState, HeadProgression, ProofJob,
-    ProvingFence, ProvingLease, ReconcileOutcome,
+    ProvingFence, ProvingLease, ReconcileOutcome, TableStatus,
 };
 use blake2::{Blake2b512, Digest as BlakeDigest};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -47,6 +47,8 @@ pub enum RelationKind {
     ShowdownReady,
     ShowdownReadyRit,
     ShowdownTerminalRit,
+    CallRoundAdvance,
+    RevealComplete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -92,17 +94,19 @@ impl RelationKind {
             Self::CallContinue => 22,
             Self::RaiseContinue | Self::BetContinue => 23,
             Self::CheckRoundAdvance => 25,
+            Self::CallRoundAdvance => 26,
             Self::FoldUncontestedTerminal | Self::BettingTimeoutTerminal => 28,
             Self::NextHand => 28,
             Self::ShowdownTerminal | Self::ShowdownTerminalRit => 28,
-            Self::ShowdownReady => 24,
-            Self::ShowdownReadyRit => 24,
+            Self::ShowdownReady => 25,
+            Self::ShowdownReadyRit => 25,
+            Self::RevealComplete => 25,
         }
     }
 
     pub const fn overlay_public_input_count(self) -> Option<u16> {
         match self {
-            Self::CheckRoundAdvance => Some(19),
+            Self::CheckRoundAdvance | Self::CallRoundAdvance => Some(19),
             _ => None,
         }
     }
@@ -119,6 +123,7 @@ impl RelationKind {
             Self::NextHand => Some(ConfirmedOperation::NextHand),
             Self::ShowdownReady => None,
             Self::ShowdownReadyRit => None,
+            Self::RevealComplete => None,
             _ => None,
         }
     }
@@ -130,8 +135,9 @@ impl RelationKind {
             | Self::RaiseContinue
             | Self::BetContinue
             | Self::FoldContinue
-            | Self::BettingTimeoutContinue => EffectKind::Continue,
-            Self::CheckRoundAdvance => EffectKind::RoundAdvance,
+            | Self::BettingTimeoutContinue
+            | Self::RevealComplete => EffectKind::Continue,
+            Self::CheckRoundAdvance | Self::CallRoundAdvance => EffectKind::RoundAdvance,
             Self::FoldUncontestedTerminal
             | Self::BettingTimeoutTerminal
             | Self::ShowdownTerminal
@@ -148,7 +154,8 @@ impl RelationKind {
             | Self::ShowdownTerminal
             | Self::ShowdownTerminalRit
             | Self::ShowdownReady
-            | Self::ShowdownReadyRit => AuthorityPolicy::Permissionless,
+            | Self::ShowdownReadyRit
+            | Self::RevealComplete => AuthorityPolicy::Permissionless,
             Self::NextHand => AuthorityPolicy::TableOperator,
             _ => AuthorityPolicy::ActorSigner,
         }
@@ -191,7 +198,7 @@ impl RelationKind {
             AleoExecutionArgumentKind::ActorAddress,
         ];
         match self {
-            Self::CheckRoundAdvance => ROUND_ADVANCE,
+            Self::CheckRoundAdvance | Self::CallRoundAdvance => ROUND_ADVANCE,
             _ if matches!(self.authority_policy(), AuthorityPolicy::ActorSigner) => ACTOR,
             _ => PERMISSIONLESS,
         }
@@ -942,6 +949,7 @@ pub trait AleoRpc {
         &mut self,
         transaction_id: &str,
         table_id: Digest,
+        expected_request: &AleoExecutionRequest,
     ) -> std::result::Result<Option<AleoFinalityObservation>, String>;
 }
 
@@ -1042,6 +1050,10 @@ impl Repository {
 
     pub const fn finality(&self) -> &FinalityState {
         &self.snapshot.finality
+    }
+
+    pub fn table_status(&self, table_id: Digest) -> Result<TableStatus> {
+        Ok(self.snapshot.finality.table_status(table_id)?)
     }
 
     pub fn outbox(&self, job_id: Digest) -> Option<&SubmissionOutboxEntry> {
@@ -1182,6 +1194,73 @@ impl Repository {
         Ok(Some(job_id))
     }
 
+    /// Build the next exact execution request without holding a repository
+    /// lock while a concrete signer generates the outer Aleo execution proof.
+    /// The returned request is reconstructed from durable payload, proof and
+    /// authenticated deployment material and is revalidated again when the
+    /// signed transaction is persisted.
+    pub fn next_execution_request<R: DeploymentRegistry>(
+        &self,
+        registry: &R,
+    ) -> Result<Option<(Digest, AleoExecutionRequest)>> {
+        let Some(job) = self.snapshot.finality.next_submittable_any() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            job.job_id,
+            self.execution_request(job.job_id, registry)?,
+        )))
+    }
+
+    pub fn execution_request<R: DeploymentRegistry>(
+        &self,
+        job_id: Digest,
+        registry: &R,
+    ) -> Result<AleoExecutionRequest> {
+        let job = self
+            .snapshot
+            .finality
+            .job(job_id)
+            .ok_or(FinalityError::UnknownJob)?;
+        let payload = self.typed_payload(job_id)?;
+        let deployment = authenticated_deployment(registry, &payload)?;
+        let proof = self.proved_artifact(job_id)?;
+        AleoExecutionRequest::build(job, &payload, &proof, &deployment)
+    }
+
+    /// Persist a transaction produced outside the repository critical
+    /// section. All durable inputs are rebuilt before accepting it, so a
+    /// signer cannot race a changed job or deployment binding.
+    pub fn prepare_signed_submission<R: DeploymentRegistry>(
+        &mut self,
+        job_id: Digest,
+        request: &AleoExecutionRequest,
+        transaction: SignedTransaction,
+        registry: &R,
+        now: u64,
+    ) -> Result<()> {
+        let expected = self.execution_request(job_id, registry)?;
+        if &expected != request {
+            return Err(RepositoryError::Corruption(
+                "signed execution request differs from durable proof material".into(),
+            ));
+        }
+        self.prepare_submission(job_id, transaction.transaction_id, &transaction.bytes, now)?;
+        Ok(())
+    }
+
+    pub fn prepared_job_ids(&self) -> Vec<Digest> {
+        self.snapshot
+            .finality
+            .job_ids_with_status(aleo_finality::ProofStatus::Prepared)
+    }
+
+    pub fn submitted_job_ids(&self) -> Vec<Digest> {
+        self.snapshot
+            .finality
+            .job_ids_with_status(aleo_finality::ProofStatus::Submitted)
+    }
+
     pub fn broadcast_prepared<R: AleoRpc>(
         &mut self,
         job_id: Digest,
@@ -1210,10 +1289,11 @@ impl Repository {
         }
     }
 
-    pub fn reconcile_submitted<R: AleoRpc>(
+    pub fn reconcile_submitted<R: AleoRpc, D: DeploymentRegistry>(
         &mut self,
         job_id: Digest,
         rpc: &mut R,
+        registry: &D,
         now: u64,
     ) -> Result<Option<ReconcileOutcome>> {
         let job = self
@@ -1230,8 +1310,9 @@ impl Repository {
         let transaction_id = job.aleo_transaction_id.ok_or_else(|| {
             RepositoryError::Corruption("Submitted job has no transaction ID".into())
         })?;
+        let request = self.execution_request(job_id, registry)?;
         let observation = rpc
-            .finalized_observation(&transaction_id, job.pre_head.table_id)
+            .finalized_observation(&transaction_id, job.pre_head.table_id, &request)
             .map_err(RepositoryError::Adapter)?;
         let Some(observation) = observation else {
             return Ok(None);
@@ -2436,6 +2517,7 @@ mod tests {
             RelationKind::ShowdownReady,
             RelationKind::ShowdownReadyRit,
             RelationKind::ShowdownTerminalRit,
+            RelationKind::CallRoundAdvance,
         ]
         .into_iter()
         .enumerate()
@@ -2447,8 +2529,11 @@ mod tests {
             }
             let circuit = d(21 + ordinal as u8);
             let manifest = d(51 + ordinal as u8);
-            let overlay =
-                (relation == RelationKind::CheckRoundAdvance).then_some((d(91), manifest));
+            let overlay = matches!(
+                relation,
+                RelationKind::CheckRoundAdvance | RelationKind::CallRoundAdvance
+            )
+            .then_some((d(91), manifest));
             let payload = typed_payload(relation, pre, post, circuit, manifest, overlay);
             let bytes = payload.encode().unwrap();
             let mut transition = job(1, pre, post, &bytes);
@@ -2927,6 +3012,7 @@ mod tests {
             &mut self,
             transaction_id: &str,
             _table_id: Digest,
+            _expected_request: &AleoExecutionRequest,
         ) -> std::result::Result<Option<AleoFinalityObservation>, String> {
             if transaction_id != "at1typedtransition" {
                 return Err("wrong transaction ID".into());
@@ -2978,18 +3064,39 @@ mod tests {
             parent_proof: repeated_proof(b"typed varuna proof"),
             overlay_proof: None,
         };
+        let deployment_registry = registry(&payload);
         assert_eq!(
             repository
-                .run_prover_once(&mut prover, &registry(&payload), 101, 1, 30)
+                .run_prover_once(&mut prover, &deployment_registry, 101, 1, 30)
                 .unwrap(),
             Some(d(1))
         );
-        assert_eq!(
+        let (job_id, request) = repository
+            .next_execution_request(&deployment_registry)
+            .unwrap()
+            .expect("proved job must be submittable");
+        assert_eq!(job_id, d(1));
+        let signed = FakeSigner.sign_exact(&request).unwrap();
+        let mut tampered = request.clone();
+        tampered.function.push_str("_tampered");
+        assert!(
             repository
-                .prepare_next_submission(d(1), &mut FakeSigner, &registry(&payload), 102)
-                .unwrap(),
-            Some(d(1))
+                .prepare_signed_submission(
+                    job_id,
+                    &tampered,
+                    signed.clone(),
+                    &deployment_registry,
+                    102,
+                )
+                .is_err()
         );
+        assert_eq!(
+            repository.finality().job(job_id).unwrap().status,
+            ProofStatus::Proved
+        );
+        repository
+            .prepare_signed_submission(job_id, &request, signed, &deployment_registry, 102)
+            .unwrap();
         let exact = b"exact typed signed transaction".to_vec();
         let mut rpc = FakeRpc {
             expected_transaction: exact,
@@ -2999,7 +3106,9 @@ mod tests {
         repository.broadcast_prepared(d(1), &mut rpc, 103).unwrap();
         assert_eq!(rpc.broadcasts, 1);
         assert_eq!(
-            repository.reconcile_submitted(d(1), &mut rpc, 104).unwrap(),
+            repository
+                .reconcile_submitted(d(1), &mut rpc, &deployment_registry, 104)
+                .unwrap(),
             Some(ReconcileOutcome::Finalized)
         );
         assert!(

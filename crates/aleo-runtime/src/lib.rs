@@ -7,7 +7,14 @@
 //! `VM::execute` performs an Aleo execution proof and
 //! can therefore be expensive; ordinary coordinator tests do not call it.
 
-use std::{marker::PhantomData, str::FromStr};
+use std::{
+    fs,
+    marker::PhantomData,
+    path::PathBuf,
+    process::Command,
+    str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use aleo_coordinator::{
     ALEO_VARUNA_PROOF_BYTES, ActorAuthorization, ActorAuthorizationVerifier, AleoExecutionArgument,
@@ -20,7 +27,7 @@ use aleo_finality::{
 use snarkvm_console::{
     account::{Address, PrivateKey, Signature},
     network::Network,
-    prelude::{CryptoRng, FromBytes, Rng, ToBytes, ToField},
+    prelude::{CryptoRng, FromBytes, Rng, SizeInDataBits, ToBytes, ToField},
     program::{Identifier, Literal, Plaintext, ProgramID, Record, ToFields, Value},
     types::Field,
 };
@@ -38,12 +45,17 @@ pub enum RuntimeError {
     Execution(String),
     #[error("Aleo encoding failed: {0}")]
     Encoding(String),
+    #[error("Aleo RPC failed: {0}")]
+    Rpc(String),
+    #[error("Leo CLI failed: {0}")]
+    LeoCli(String),
 }
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;
 
 pub const ALEO_STATE_PROGRAM: &str = "zgame_poker_state_v1.aleo";
 pub const ALEO_TABLE_HEAD_MAPPING: &str = "table_head";
+static LEO_INVOCATION_NONCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn actor_address_binding<N: Network>(private_key: &PrivateKey<N>) -> Result<(String, Digest)> {
     let address = Address::try_from(private_key)
@@ -56,9 +68,43 @@ pub fn actor_address_binding<N: Network>(private_key: &PrivateKey<N>) -> Result<
     Ok((address.to_string(), address_field))
 }
 
-/// Sign the exact Leo array value consumed by `sign.verify` in the betting
-/// wrapper. Aleo arrays are signed through `Value::to_fields`; signing the raw
-/// statement fields would use a different message encoding and fail on-chain.
+/// Return the exact byte message accepted by Leo/Shield `signMessage` and by
+/// the betting wrapper's padded `sign.verify` field array.
+///
+/// snarkVM byte signatures pack the message into field-capacity chunks. The
+/// raw Leo array is padded only when its encoded field stream is not byte
+/// aligned, preventing `sign_bytes` from introducing a trailing zero field.
+pub fn actor_authorization_message<N: Network>(statement: &LeoPublicStatement) -> Result<Vec<u8>> {
+    let fields = padded_statement_fields::<N>(statement)?;
+    let bits_per_field = Field::<N>::size_in_data_bits();
+    let mut bits = Vec::with_capacity(fields.len() * bits_per_field);
+    for field in fields {
+        let field_bits = field.to_bits_le();
+        if field_bits.len() < bits_per_field {
+            return Err(RuntimeError::Encoding(
+                "Aleo field bit encoding is shorter than its data capacity".into(),
+            ));
+        }
+        bits.extend(field_bits.into_iter().take(bits_per_field));
+    }
+    if bits.len() % 8 != 0 {
+        return Err(RuntimeError::Encoding(
+            "padded actor authorization message is not byte aligned".into(),
+        ));
+    }
+    Ok(bits
+        .chunks_exact(8)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .enumerate()
+                .fold(0u8, |byte, (index, bit)| byte | (u8::from(*bit) << index))
+        })
+        .collect())
+}
+
+/// Sign the exact padded message consumed by `sign.verify` in the betting
+/// wrapper. This is the same byte API exposed by browser Aleo wallets.
 pub fn sign_actor_authorization<N, R>(
     private_key: &PrivateKey<N>,
     statement: &LeoPublicStatement,
@@ -69,9 +115,9 @@ where
     R: Rng + CryptoRng,
 {
     let (address, address_field) = actor_address_binding(private_key)?;
-    let message = statement_message::<N>(statement)?;
+    let message = actor_authorization_message::<N>(statement)?;
     let signature = private_key
-        .sign(&message, rng)
+        .sign_bytes(&message, rng)
         .map_err(|error| RuntimeError::Encoding(error.to_string()))?;
     Ok(ActorAuthorization {
         address,
@@ -128,8 +174,8 @@ pub fn verify_actor_authorization<N: Network>(
     }
     let signature = Signature::<N>::from_str(&authorization.signature)
         .map_err(|error| RuntimeError::InvalidRequest(error.to_string()))?;
-    let message = statement_message::<N>(statement)?;
-    if !signature.verify(&address, &message) {
+    let message = actor_authorization_message::<N>(statement)?;
+    if !signature.verify_bytes(&address, &message) {
         return Err(RuntimeError::InvalidRequest(
             "actor signature does not authenticate the complete Leo statement".into(),
         ));
@@ -196,11 +242,291 @@ fn statement_message<N: Network>(statement: &LeoPublicStatement) -> Result<Vec<F
         .map_err(|error| RuntimeError::InvalidRequest(error.to_string()))
 }
 
+fn padded_statement_fields<N: Network>(statement: &LeoPublicStatement) -> Result<Vec<Field<N>>> {
+    let mut padded = statement.clone();
+    for added_fields in 0..=8 {
+        let message_fields = statement_message::<N>(&padded)?;
+        if (message_fields.len() * Field::<N>::size_in_data_bits()) % 8 == 0 {
+            return Ok(message_fields);
+        }
+        if added_fields < 8 {
+            padded.fields.push([0; 32]);
+        }
+    }
+    Err(RuntimeError::Encoding(
+        "actor authorization array did not become byte aligned after eight raw padding fields"
+            .into(),
+    ))
+}
+
 /// Network transport stays outside the ledger observer. Implementations may
 /// use an authenticated node RPC, a validator mempool, or a local snarkOS
 /// endpoint, but retries must submit the exact persisted transaction bytes.
 pub trait ExactTransactionBroadcaster {
     fn broadcast_exact(&mut self, transaction: &[u8]) -> std::result::Result<(), String>;
+}
+
+/// Converts an authenticated coordinator request into wallet/CLI literals.
+/// Keeping this conversion beside the snarkVM signer prevents the HTTP layer
+/// from reimplementing field, proof, address, or signature formatting.
+pub fn aleo_execution_inputs<N: Network>(request: &AleoExecutionRequest) -> Result<Vec<String>> {
+    request
+        .arguments
+        .iter()
+        .map(|argument| argument_value::<N>(argument).map(|value| value.to_string()))
+        .collect()
+}
+
+/// Exact transaction signer backed by the official Leo CLI. This is a
+/// deployment adapter for hosts that do not embed a synchronized snarkVM VM.
+/// It deliberately omits `--broadcast`: the resulting JSON transaction is
+/// first persisted by the coordinator outbox and only then sent by
+/// [`ExplorerBroadcaster`], preserving exact retry bytes.
+pub struct LeoCliExecutionSigner<N: Network> {
+    leo_bin: PathBuf,
+    private_key: String,
+    network: String,
+    endpoint: String,
+    priority_fee_microcredits: u64,
+    marker: PhantomData<N>,
+}
+
+impl<N: Network> LeoCliExecutionSigner<N> {
+    pub fn new(
+        leo_bin: impl Into<PathBuf>,
+        private_key: impl Into<String>,
+        network: impl Into<String>,
+        endpoint: impl Into<String>,
+        priority_fee_microcredits: u64,
+    ) -> Result<Self> {
+        let private_key = private_key.into();
+        PrivateKey::<N>::from_str(private_key.trim())
+            .map_err(|error| RuntimeError::InvalidRequest(error.to_string()))?;
+        let network = network.into();
+        if network != "testnet" && network != "mainnet" && network != "canary" {
+            return Err(RuntimeError::InvalidRequest(format!(
+                "unsupported Leo network {network}"
+            )));
+        }
+        let endpoint = endpoint.into().trim_end_matches('/').to_owned();
+        if endpoint.is_empty() {
+            return Err(RuntimeError::InvalidRequest(
+                "Leo RPC endpoint is empty".into(),
+            ));
+        }
+        Ok(Self {
+            leo_bin: leo_bin.into(),
+            private_key,
+            network,
+            endpoint,
+            priority_fee_microcredits,
+            marker: PhantomData,
+        })
+    }
+
+    fn invoke(&self, request: &AleoExecutionRequest) -> Result<SignedTransaction> {
+        let inputs = aleo_execution_inputs::<N>(request)?;
+        let nonce = LEO_INVOCATION_NONCE.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("zgame-aleo-leo-{}-{nonce}", std::process::id()));
+        fs::create_dir(&directory).map_err(|error| {
+            RuntimeError::LeoCli(format!("create {}: {error}", directory.display()))
+        })?;
+        let output_path = directory.join("execute.json");
+        let mut command = Command::new(&self.leo_bin);
+        command
+            .arg("execute")
+            .arg(format!("{}::{}", request.program, request.function))
+            .args(inputs)
+            .arg("--yes")
+            .arg("--network")
+            .arg(&self.network)
+            .arg("--endpoint")
+            .arg(&self.endpoint)
+            .arg("--no-local")
+            .arg("--json-output")
+            .arg(&output_path)
+            .arg("--priority-fees")
+            .arg(self.priority_fee_microcredits.to_string())
+            .env("PRIVATE_KEY", self.private_key.trim());
+        let output = command.output().map_err(|error| {
+            RuntimeError::LeoCli(format!("start {}: {error}", self.leo_bin.display()))
+        });
+        let result = match output {
+            Ok(output) if output.status.success() => {
+                let bytes = fs::read(&output_path).map_err(|error| {
+                    RuntimeError::LeoCli(format!(
+                        "read Leo JSON output {}: {error}",
+                        output_path.display()
+                    ))
+                })?;
+                signed_transaction_from_leo_json(&bytes)
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                Err(RuntimeError::LeoCli(format!(
+                    "execution exited with {}: {}{}",
+                    output.status,
+                    truncate_cli_output(&stderr),
+                    truncate_cli_output(&stdout)
+                )))
+            }
+            Err(error) => Err(error),
+        };
+        let _ = fs::remove_dir_all(&directory);
+        result
+    }
+}
+
+impl<N: Network> AleoExecutionSigner for LeoCliExecutionSigner<N> {
+    fn sign_exact(
+        &mut self,
+        request: &AleoExecutionRequest,
+    ) -> std::result::Result<SignedTransaction, String> {
+        self.invoke(request).map_err(|error| error.to_string())
+    }
+}
+
+fn truncate_cli_output(value: &str) -> String {
+    const LIMIT: usize = 2_000;
+    let value = value.trim();
+    if value.chars().count() <= LIMIT {
+        value.to_owned()
+    } else {
+        format!("{}…", value.chars().take(LIMIT).collect::<String>())
+    }
+}
+
+fn signed_transaction_from_leo_json(bytes: &[u8]) -> Result<SignedTransaction> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| RuntimeError::LeoCli(format!("decode Leo JSON output: {error}")))?;
+    let transaction = find_execute_transaction_json(&value).ok_or_else(|| {
+        RuntimeError::LeoCli("Leo JSON output contains no execute transaction".into())
+    })?;
+    let transaction_id = transaction
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| value.starts_with("at1"))
+        .ok_or_else(|| RuntimeError::LeoCli("Leo transaction has no canonical ID".into()))?
+        .to_owned();
+    let bytes = serde_json::to_vec(&transaction)
+        .map_err(|error| RuntimeError::LeoCli(format!("encode Leo transaction: {error}")))?;
+    Ok(SignedTransaction {
+        transaction_id,
+        bytes,
+    })
+}
+
+fn find_execute_transaction_json(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(object)
+            if object.get("type").and_then(serde_json::Value::as_str) == Some("execute")
+                && object
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id.starts_with("at1"))
+                && object.contains_key("execution") =>
+        {
+            Some(value.clone())
+        }
+        serde_json::Value::Object(object) => {
+            object.values().find_map(find_execute_transaction_json)
+        }
+        serde_json::Value::Array(values) => values.iter().find_map(find_execute_transaction_json),
+        serde_json::Value::String(text) => serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|nested| find_execute_transaction_json(&nested)),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+pub struct ExplorerBroadcaster {
+    client: reqwest::blocking::Client,
+    network_url: String,
+}
+
+impl ExplorerBroadcaster {
+    pub fn new(endpoint: &str, network: &str) -> Result<Self> {
+        let endpoint = endpoint.trim_end_matches('/');
+        if endpoint.is_empty() || network.is_empty() {
+            return Err(RuntimeError::InvalidRequest(
+                "Explorer endpoint or network is empty".into(),
+            ));
+        }
+        Ok(Self {
+            client: reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .map_err(|error| RuntimeError::Rpc(error.to_string()))?,
+            network_url: format!("{endpoint}/{network}"),
+        })
+    }
+
+    fn url(&self, suffix: &str) -> String {
+        format!("{}/{}", self.network_url, suffix.trim_start_matches('/'))
+    }
+}
+
+impl ExactTransactionBroadcaster for ExplorerBroadcaster {
+    fn broadcast_exact(&mut self, transaction: &[u8]) -> std::result::Result<(), String> {
+        let value: serde_json::Value = serde_json::from_slice(transaction)
+            .map_err(|error| format!("persisted transaction is not JSON: {error}"))?;
+        let expected_id = value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "persisted transaction JSON has no ID".to_owned())?;
+        let response = self
+            .client
+            .post(self.url("transaction/broadcast"))
+            .json(&value)
+            .send()
+            .map_err(|error| format!("Aleo broadcast RPC is unavailable: {error}"))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .map_err(|error| format!("read Aleo broadcast response: {error}"))?;
+        if !status.is_success() {
+            let known = self
+                .client
+                .get(self.url(&format!("transaction/{expected_id}")))
+                .send()
+                .ok()
+                .filter(|response| response.status().is_success())
+                .and_then(|response| response.json::<serde_json::Value>().ok())
+                .and_then(|value| {
+                    value
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .is_some_and(|transaction_id| transaction_id == expected_id);
+            if known {
+                return Ok(());
+            }
+            return Err(format!("Aleo broadcast failed ({status}): {body}"));
+        }
+        let reported = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| find_at1_string(&value).map(str::to_owned))
+            .unwrap_or_else(|| body.trim_matches('"').trim().to_owned());
+        if reported != expected_id {
+            return Err(format!(
+                "Aleo broadcast returned transaction {reported}, expected {expected_id}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn find_at1_string(value: &serde_json::Value) -> Option<&str> {
+    match value {
+        serde_json::Value::String(value) if value.starts_with("at1") => Some(value),
+        serde_json::Value::Array(values) => values.iter().find_map(find_at1_string),
+        serde_json::Value::Object(values) => values.values().find_map(find_at1_string),
+        _ => None,
+    }
 }
 
 /// Aleo RPC backed by an already synchronized canonical snarkVM ledger.
@@ -400,9 +726,315 @@ where
         &mut self,
         transaction_id: &str,
         table_id: Digest,
+        _expected_request: &AleoExecutionRequest,
     ) -> std::result::Result<Option<AleoFinalityObservation>, String> {
         self.observe(transaction_id, table_id)
             .map_err(|error| error.to_string())
+    }
+}
+
+/// Testnet/Mainnet observer backed by the public Aleo REST surface. It
+/// authenticates inclusion through the canonical block returned for the
+/// transaction ID, enforces confirmation depth, rechecks that height's block
+/// hash and state root, and only then reads `table_head`. Per-table submission
+/// remains serial, so a newer value for the same key is treated as a mismatch
+/// by coordinator reconciliation instead of being accepted as the submitted
+/// transition.
+pub struct ExplorerAleoRpc<N: Network> {
+    broadcaster: ExplorerBroadcaster,
+    minimum_confirmations: u32,
+    marker: PhantomData<N>,
+}
+
+impl<N: Network> ExplorerAleoRpc<N> {
+    pub fn new(endpoint: &str, network: &str, minimum_confirmations: u32) -> Result<Self> {
+        if minimum_confirmations == 0 {
+            return Err(RuntimeError::InvalidRequest(
+                "minimum Aleo confirmation depth must be nonzero".into(),
+            ));
+        }
+        Ok(Self {
+            broadcaster: ExplorerBroadcaster::new(endpoint, network)?,
+            minimum_confirmations,
+            marker: PhantomData,
+        })
+    }
+
+    fn get_text(&self, suffix: &str) -> Result<Option<String>> {
+        let response = self
+            .broadcaster
+            .client
+            .get(self.broadcaster.url(suffix))
+            .send()
+            .map_err(|error| RuntimeError::Rpc(error.to_string()))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let status = response.status();
+        let body = response
+            .text()
+            .map_err(|error| RuntimeError::Rpc(error.to_string()))?;
+        if !status.is_success() {
+            return Err(RuntimeError::Rpc(format!(
+                "GET {suffix} failed ({status}): {body}"
+            )));
+        }
+        Ok(Some(body))
+    }
+
+    fn get_json(&self, suffix: &str) -> Result<Option<serde_json::Value>> {
+        let Some(body) = self.get_text(suffix)? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&body)
+            .map(Some)
+            .map_err(|error| RuntimeError::Rpc(format!("decode GET {suffix}: {error}")))
+    }
+
+    fn observe(
+        &self,
+        transaction_id: &str,
+        table_id: Digest,
+        expected_program: &str,
+        expected_function: &str,
+    ) -> Result<Option<AleoFinalityObservation>> {
+        N::TransactionID::from_str(transaction_id)
+            .map_err(|_| RuntimeError::InvalidRequest("invalid Aleo transaction ID".into()))?;
+        let Some(block_hash_body) = self.get_text(&format!("find/blockHash/{transaction_id}"))?
+        else {
+            return Ok(None);
+        };
+        let block_hash_text = rpc_string(&block_hash_body, "block hash")?;
+        let block = self
+            .get_json(&format!("block/{block_hash_text}"))?
+            .ok_or_else(|| RuntimeError::Rpc("transaction block disappeared".into()))?;
+        let observed_hash = json_string(&block, &["block_hash"])?;
+        if observed_hash != block_hash_text {
+            return Err(RuntimeError::Rpc(
+                "transaction lookup and block body disagree on block hash".into(),
+            ));
+        }
+        let height = json_u64_path(&block, &["header", "metadata", "height"])?;
+        let block_height = u32::try_from(height)
+            .map_err(|_| RuntimeError::Rpc("Aleo block height exceeds u32".into()))?;
+        let latest_height = self
+            .get_text("latest/height")?
+            .ok_or_else(|| RuntimeError::Rpc("latest Aleo height is missing".into()))?
+            .trim()
+            .parse::<u32>()
+            .map_err(|error| RuntimeError::Rpc(format!("invalid latest Aleo height: {error}")))?;
+        let confirmation_depth = latest_height
+            .checked_sub(block_height)
+            .and_then(|distance| distance.checked_add(1))
+            .ok_or_else(|| RuntimeError::Rpc("invalid Aleo confirmation depth".into()))?;
+        if confirmation_depth < self.minimum_confirmations {
+            return Ok(None);
+        }
+
+        let canonical = self
+            .get_json(&format!("block/{block_height}"))?
+            .ok_or_else(|| RuntimeError::Rpc("canonical Aleo block is missing".into()))?;
+        if json_string(&canonical, &["block_hash"])? != block_hash_text {
+            return Err(RuntimeError::Rpc(
+                "transaction block is no longer canonical".into(),
+            ));
+        }
+        let state_root_body = self
+            .get_text(&format!("stateRoot/{block_height}"))?
+            .ok_or_else(|| RuntimeError::Rpc("Aleo state root is missing".into()))?;
+        let state_root_text = rpc_string(&state_root_body, "state root")?;
+        let block_hash = N::BlockHash::from_str(&block_hash_text)
+            .map_err(|_| RuntimeError::Rpc("invalid Aleo block hash".into()))?;
+        let state_root = N::StateRoot::from_str(&state_root_text)
+            .map_err(|_| RuntimeError::Rpc("invalid Aleo state root".into()))?;
+
+        let (execution_status, table_head) = if let Some(confirmed) =
+            find_confirmed_transaction_json(&block, transaction_id)
+        {
+            let status = confirmed
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| RuntimeError::Rpc("confirmed transaction has no status".into()))?;
+            match status {
+                "accepted" => {
+                    validate_execution_target(confirmed, expected_program, expected_function)?;
+                    let table_field = field_from_digest::<N>(table_id)?;
+                    let mapping = self
+                        .get_text(&format!(
+                            "program/{ALEO_STATE_PROGRAM}/mapping/{ALEO_TABLE_HEAD_MAPPING}/{table_field}"
+                        ))?
+                        .ok_or_else(|| {
+                            RuntimeError::Rpc("accepted transaction has no table_head".into())
+                        })?;
+                    let literal = rpc_string(&mapping, "table_head")?;
+                    let value = Value::<N>::from_str(&literal)
+                        .map_err(|error| RuntimeError::Rpc(error.to_string()))?;
+                    (
+                        AleoExecutionStatus::Accepted,
+                        Some(decode_table_head(&value, table_id)?),
+                    )
+                }
+                "rejected" => (AleoExecutionStatus::Rejected, None),
+                other => {
+                    return Err(RuntimeError::Rpc(format!(
+                        "unknown confirmed transaction status {other}"
+                    )));
+                }
+            }
+        } else if json_array_contains(&block, "aborted_transaction_ids", transaction_id) {
+            (AleoExecutionStatus::Aborted, None)
+        } else {
+            return Err(RuntimeError::Rpc(
+                "transaction block has neither a confirmed nor aborted entry".into(),
+            ));
+        };
+        let observation = AleoFinalityObservation {
+            transaction_id: transaction_id.to_owned(),
+            block_height,
+            block_hash: canonical_digest(&block_hash)?,
+            state_root: canonical_digest(&state_root)?,
+            confirmation_depth,
+            execution_status,
+            table_head,
+        };
+        observation
+            .validate()
+            .map_err(|error| RuntimeError::Rpc(error.to_string()))?;
+        Ok(Some(observation))
+    }
+
+    pub fn observe_program_transition(
+        &self,
+        transaction_id: &str,
+        table_id: Digest,
+        program: &str,
+        function: &str,
+    ) -> Result<Option<AleoFinalityObservation>> {
+        self.observe(transaction_id, table_id, program, function)
+    }
+}
+
+impl<N: Network> AleoRpc for ExplorerAleoRpc<N> {
+    fn broadcast_exact(&mut self, transaction: &[u8]) -> std::result::Result<(), String> {
+        self.broadcaster.broadcast_exact(transaction)
+    }
+
+    fn finalized_observation(
+        &mut self,
+        transaction_id: &str,
+        table_id: Digest,
+        expected_request: &AleoExecutionRequest,
+    ) -> std::result::Result<Option<AleoFinalityObservation>, String> {
+        self.observe(
+            transaction_id,
+            table_id,
+            &expected_request.program,
+            &expected_request.function,
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+fn rpc_string(body: &str, label: &str) -> Result<String> {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(serde_json::Value::String(value)) if !value.is_empty() => Ok(value),
+        Ok(serde_json::Value::Null) => Err(RuntimeError::Rpc(format!("{label} is null"))),
+        Ok(_) => Err(RuntimeError::Rpc(format!(
+            "{label} response is not a JSON string"
+        ))),
+        Err(_) if !body.trim().is_empty() => Ok(body.trim().to_owned()),
+        Err(error) => Err(RuntimeError::Rpc(format!(
+            "decode {label} response: {error}"
+        ))),
+    }
+}
+
+fn json_string(value: &serde_json::Value, path: &[&str]) -> Result<String> {
+    let mut current = value;
+    for name in path {
+        current = current
+            .get(*name)
+            .ok_or_else(|| RuntimeError::Rpc(format!("JSON is missing {}", path.join("."))))?;
+    }
+    current
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| RuntimeError::Rpc(format!("JSON {} is not a string", path.join("."))))
+}
+
+fn json_u64_path(value: &serde_json::Value, path: &[&str]) -> Result<u64> {
+    let mut current = value;
+    for name in path {
+        current = current
+            .get(*name)
+            .ok_or_else(|| RuntimeError::Rpc(format!("JSON is missing {}", path.join("."))))?;
+    }
+    current
+        .as_u64()
+        .ok_or_else(|| RuntimeError::Rpc(format!("JSON {} is not a u64", path.join("."))))
+}
+
+fn find_confirmed_transaction_json<'a>(
+    block: &'a serde_json::Value,
+    transaction_id: &str,
+) -> Option<&'a serde_json::Value> {
+    block.get("transactions")?.as_array()?.iter().find(|entry| {
+        entry
+            .get("transaction")
+            .and_then(|transaction| transaction.get("id"))
+            .and_then(serde_json::Value::as_str)
+            == Some(transaction_id)
+    })
+}
+
+fn validate_execution_target(
+    confirmed: &serde_json::Value,
+    expected_program: &str,
+    expected_function: &str,
+) -> Result<()> {
+    let transitions = confirmed
+        .get("transaction")
+        .and_then(|transaction| transaction.get("execution"))
+        .and_then(|execution| execution.get("transitions"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| RuntimeError::Rpc("accepted transaction has no transitions".into()))?;
+    let matches = transitions
+        .iter()
+        .filter(|transition| {
+            transition
+                .get("program")
+                .and_then(serde_json::Value::as_str)
+                == Some(expected_program)
+                && transition
+                    .get("function")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(expected_function)
+        })
+        .count();
+    if matches != 1 {
+        return Err(RuntimeError::Rpc(format!(
+            "accepted transaction contains {matches} matching {}::{} transitions, expected one",
+            expected_program, expected_function
+        )));
+    }
+    Ok(())
+}
+
+fn json_array_contains(value: &serde_json::Value, name: &str, needle: &str) -> bool {
+    match value {
+        serde_json::Value::Object(values) => {
+            values.get(name).is_some_and(|candidate| {
+                candidate
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(needle)))
+            }) || values
+                .values()
+                .any(|value| json_array_contains(value, name, needle))
+        }
+        serde_json::Value::Array(values) => values
+            .iter()
+            .any(|value| json_array_contains(value, name, needle)),
+        _ => false,
     }
 }
 
@@ -761,6 +1393,24 @@ mod tests {
         let authorization =
             sign_bound_actor_authorization(&private_key, &actor_statement, 15, rng).unwrap();
         verify_actor_authorization::<MainnetV0>(&authorization, &actor_statement).unwrap();
+        let padded_fields = padded_statement_fields::<MainnetV0>(&actor_statement).unwrap();
+        assert_eq!(padded_fields.len(), 26);
+        let wallet_message = actor_authorization_message::<MainnetV0>(&actor_statement).unwrap();
+        assert_eq!(wallet_message.len(), 819);
+        let signature = Signature::<MainnetV0>::from_str(&authorization.signature).unwrap();
+        let address = Address::<MainnetV0>::from_str(&authorization.address).unwrap();
+        assert!(signature.verify(&address, &padded_fields));
+
+        let mut terminal_statement = actor_statement.clone();
+        terminal_statement.fields.resize(29, [0; 32]);
+        let terminal_fields = padded_statement_fields::<MainnetV0>(&terminal_statement).unwrap();
+        assert_eq!(terminal_fields.len(), 36);
+        assert_eq!(
+            actor_authorization_message::<MainnetV0>(&terminal_statement)
+                .unwrap()
+                .len(),
+            1_134
+        );
 
         let mut changed_amount = actor_statement.clone();
         changed_amount.fields[16] = f(16);
@@ -846,6 +1496,83 @@ mod tests {
     #[test]
     fn malformed_proof_length_is_rejected_before_vm_execution() {
         assert!(argument_value::<MainnetV0>(&AleoExecutionArgument::Proof(vec![1; 956])).is_err());
+    }
+
+    #[test]
+    fn explorer_block_fixture_binds_one_exact_execution_target() {
+        let block = serde_json::json!({
+            "transactions": [{
+                "status": "accepted",
+                "transaction": {
+                    "id": "at1fixture",
+                    "execution": {
+                        "transitions": [
+                            {
+                                "program": "credits.aleo",
+                                "function": "fee_public"
+                            },
+                            {
+                                "program": "zgame_poker_betting_v1.aleo",
+                                "function": "apply_check_continue_v1"
+                            }
+                        ]
+                    }
+                }
+            }],
+            "aborted_transaction_ids": ["at1aborted"]
+        });
+        let confirmed = find_confirmed_transaction_json(&block, "at1fixture").unwrap();
+        validate_execution_target(
+            confirmed,
+            "zgame_poker_betting_v1.aleo",
+            "apply_check_continue_v1",
+        )
+        .unwrap();
+        assert!(
+            validate_execution_target(
+                confirmed,
+                "zgame_poker_betting_v1.aleo",
+                "apply_call_continue_v1",
+            )
+            .is_err()
+        );
+        let mut duplicated = confirmed.clone();
+        let transitions = duplicated["transaction"]["execution"]["transitions"]
+            .as_array_mut()
+            .unwrap();
+        transitions.push(transitions[1].clone());
+        assert!(
+            validate_execution_target(
+                &duplicated,
+                "zgame_poker_betting_v1.aleo",
+                "apply_check_continue_v1",
+            )
+            .is_err()
+        );
+        assert!(json_array_contains(
+            &block,
+            "aborted_transaction_ids",
+            "at1aborted"
+        ));
+    }
+
+    #[test]
+    fn leo_json_output_extracts_one_exact_unbroadcast_transaction() {
+        let bytes = br#"{
+            "command": "execute",
+            "result": {
+                "transaction": {
+                    "type": "execute",
+                    "id": "at1exacttransaction",
+                    "execution": { "transitions": [] }
+                }
+            }
+        }"#;
+        let signed = signed_transaction_from_leo_json(bytes).unwrap();
+        assert_eq!(signed.transaction_id, "at1exacttransaction");
+        let transaction: serde_json::Value = serde_json::from_slice(&signed.bytes).unwrap();
+        assert_eq!(transaction["id"], "at1exacttransaction");
+        assert_eq!(transaction["type"], "execute");
     }
 
     fn table_head_value() -> Value<MainnetV0> {

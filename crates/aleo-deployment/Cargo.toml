@@ -11,8 +11,7 @@ aleo-finality = { path = "../aleo-finality" }
 aleo-varuna = { path = "../aleo-varuna" }
 blake2.workspace = true
 borsh.workspace = true
+hex.workspace = true
 snarkvm-console.workspace = true
+snarkvm-synthesizer-program.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-snarkvm-synthesizer-program = "=4.7.3"

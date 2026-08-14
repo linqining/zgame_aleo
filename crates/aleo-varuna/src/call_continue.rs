@@ -100,7 +100,7 @@ fn nullifier(public: &CallContinuePublicInputs) -> Result<NativeField, String> {
     MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())
 }
 
-fn derive_post(
+pub fn apply_call_continue_native(
     witness: &IncrementalContinueWitness,
 ) -> Result<(u64, BettingGlobal, SeatOpening, BettingLifecycle), String> {
     witness.pre_global.validate()?;
@@ -223,7 +223,8 @@ pub fn derive_call_continue_public_inputs(
     if manifest_digest == NativeField::from_u64(0) || fee_config_hash == NativeField::from_u64(0) {
         return Err("deployment identity is zero".into());
     }
-    let (amount, post, actor_post, post_lifecycle) = derive_post(&witness.transition)?;
+    let (amount, post, actor_post, post_lifecycle) =
+        apply_call_continue_native(&witness.transition)?;
     let (pre_state, post_state, pre_lifecycle, post_lifecycle_root) =
         roots(&witness.transition, &post, &actor_post, &post_lifecycle)?;
     let transition = &witness.async_transition;
@@ -678,7 +679,7 @@ mod tests {
             },
             rules,
         };
-        let (_, post, actor_post, lifecycle) = derive_post(&inner).unwrap();
+        let (_, post, actor_post, lifecycle) = apply_call_continue_native(&inner).unwrap();
         let (pre_state, post_state, pre_lifecycle, post_lifecycle) =
             roots(&inner, &post, &actor_post, &lifecycle).unwrap();
         let manifest = NativeField::from_u64(206);
@@ -736,12 +737,14 @@ mod tests {
         let (public, mut witness) = fixture(100);
         witness.transition.pre_global.acted_mask = 0b001;
         let (post, _, _) = {
-            let (_, post, seat, lifecycle) = derive_post(&witness.transition).unwrap();
+            let (_, post, seat, lifecycle) =
+                apply_call_continue_native(&witness.transition).unwrap();
             (post, seat, lifecycle)
         };
         assert_eq!(post.acted_mask & 1, 1);
         let (post, actor_post, post_lifecycle) = {
-            let (_, post, seat, lifecycle) = derive_post(&witness.transition).unwrap();
+            let (_, post, seat, lifecycle) =
+                apply_call_continue_native(&witness.transition).unwrap();
             (post, seat, lifecycle)
         };
         let (pre_state, post_state, pre_lifecycle, post_lifecycle_root) =

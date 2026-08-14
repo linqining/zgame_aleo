@@ -1,0 +1,24 @@
+[package]
+name = "aleo-prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fixed-key Aleo-native Varuna relation worker"
+
+[features]
+default = []
+keygen-fixtures = ["dep:aleo-service"]
+prover-tests = ["keygen-fixtures"]
+
+[dependencies]
+aleo-coordinator = { path = "../aleo-coordinator" }
+aleo-deployment = { path = "../aleo-deployment" }
+aleo-game = { path = "../aleo-game" }
+aleo-service = { path = "../aleo-service", optional = true }
+aleo-varuna = { path = "../aleo-varuna" }
+snarkvm-algorithms = "=4.7.3"
+snarkvm-circuit.workspace = true
+snarkvm-console.workspace = true
+snarkvm-synthesizer-snark = "=4.7.3"
+rand_10 = { package = "rand", version = "0.10.2" }
+thiserror.workspace = true

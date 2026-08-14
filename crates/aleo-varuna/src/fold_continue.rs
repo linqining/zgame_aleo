@@ -99,7 +99,7 @@ fn nullifier(
     MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())
 }
 
-pub(crate) fn derive_post(
+pub fn apply_fold_continue_native(
     witness: &IncrementalContinueWitness,
 ) -> Result<
     (
@@ -223,7 +223,7 @@ pub(crate) fn derive_fold_like_public_inputs(
     if manifest_digest == NativeField::from_u64(0) || fee_config_hash == NativeField::from_u64(0) {
         return Err("deployment identity is zero".into());
     }
-    let (post, actor_post, post_lifecycle) = derive_post(&witness.transition)?;
+    let (post, actor_post, post_lifecycle) = apply_fold_continue_native(&witness.transition)?;
     let (pre_state, post_state, pre_lifecycle, post_lifecycle_root) =
         roots(&witness.transition, &post, &actor_post, &post_lifecycle)?;
     let transition = &witness.async_transition;
@@ -695,7 +695,8 @@ mod tests {
             },
             rules,
         };
-        let (post, actor_post, post_lifecycle) = derive_post(&witness_inner).unwrap();
+        let (post, actor_post, post_lifecycle) =
+            apply_fold_continue_native(&witness_inner).unwrap();
         let (pre_state, post_state, pre_lifecycle, post_lifecycle_root) =
             roots(&witness_inner, &post, &actor_post, &post_lifecycle).unwrap();
         let manifest = NativeField::from_u64(706);
@@ -727,7 +728,7 @@ mod tests {
     #[test]
     fn fold_continue_native_and_r1cs_bind_complete_transition() {
         let (public, witness) = fixture();
-        let (post, actor_post, _) = derive_post(&witness.transition).unwrap();
+        let (post, actor_post, _) = apply_fold_continue_native(&witness.transition).unwrap();
         assert!(actor_post.folded);
         assert_eq!(actor_post.status, 3);
         assert_eq!(post.live_mask, 0b101);

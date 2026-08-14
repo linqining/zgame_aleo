@@ -64,7 +64,7 @@ pub fn evaluate_betting_timeout_continue_assignment(
 mod tests {
     use super::*;
     use crate::{
-        fold_continue::{derive_post, fold_continue_circuit_id, roots},
+        fold_continue::{apply_fold_continue_native, fold_continue_circuit_id, roots},
         incremental_state::{
             BettingGlobal, BettingLifecycle, BettingRules, IncrementalContinueWitness, SeatOpening,
             StatePath, hash_rules_native,
@@ -151,7 +151,7 @@ mod tests {
         };
         let manifest = NativeField::from_u64(1_706);
         let fee = NativeField::from_u64(1_708);
-        let (post, actor_post, post_lifecycle) = derive_post(&transition).unwrap();
+        let (post, actor_post, post_lifecycle) = apply_fold_continue_native(&transition).unwrap();
         let (pre_state, post_state, pre_lifecycle_root, post_lifecycle_root) =
             roots(&transition, &post, &actor_post, &post_lifecycle).unwrap();
         (

@@ -20,20 +20,22 @@ use crate::{
         hash_terminal_lifecycle, hash_terminal_lifecycle_native, inject_global, inject_rules,
         inject_seats, inject_terminal_lifecycle, select_mask_bit, u8_constant,
     },
-    round_advance::ROUND_OVERLAY_STATE_DOMAIN,
+    round_advance::{
+        ROUND_DEAL_SCHEDULE_DOMAIN, ROUND_OVERLAY_STATE_DOMAIN, RoundOverlayState,
+        round_deal_schedule_root_native,
+    },
     transition::NativeField,
 };
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const NEXT_HAND_PUBLIC_INPUT_COUNT: usize = 28;
 pub const NEXT_HAND_CIRCUIT_ID_DOMAIN: &str =
-    "zgame.aleo.poker.relation.next-hand.incremental.confirmed.v2";
+    "zgame.aleo.poker.relation.next-hand.incremental.confirmed.v3";
 pub const NEXT_HAND_TRANSITION_DOMAIN: &str =
     "zgame.aleo.poker.transition.next-hand.incremental.confirmed.v1";
 pub const NEXT_HAND_NULLIFIER_DOMAIN: &str =
     "zgame.aleo.poker.nullifier.next-hand.incremental.confirmed.v1";
 pub const NEXT_HAND_AUX_DOMAIN: &str = "zgame.aleo.poker.next-hand.aux.v1";
-pub const NEXT_HAND_SCHEDULE_DOMAIN: &str = "zgame.aleo.poker.next-hand.deal-schedule.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NextHandTransition {
@@ -107,6 +109,14 @@ pub struct NextHandWitness {
     pub deck_lineage_root: NativeField,
     pub deck: [u8; DECK_SIZE],
     pub transition: NextHandTransition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextHandStateTransition {
+    pub post_global: BettingGlobal,
+    pub post_seats: [SeatOpening; MAX_SEATS],
+    pub post_lifecycle: BettingLifecycle,
+    pub post_overlay: RoundOverlayState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,24 +236,6 @@ fn closed_overlay_native(lifecycle: &TerminalLifecycle) -> Result<NativeField, S
     .map_err(|error| error.to_string())
 }
 
-fn schedule_root_native(
-    table: NativeField,
-    hand: u32,
-    participants: u16,
-    opening: NativeField,
-    lineage: NativeField,
-) -> Result<NativeField, String> {
-    MainnetV0::hash_psd8(&[
-        ConsoleField::new_domain_separator(NEXT_HAND_SCHEDULE_DOMAIN),
-        table,
-        NativeField::from_u32(hand),
-        NativeField::from_u16(participants),
-        opening,
-        lineage,
-    ])
-    .map_err(|error| error.to_string())
-}
-
 fn overlay_root_native(
     opening: NativeField,
     economic: NativeField,
@@ -252,7 +244,7 @@ fn overlay_root_native(
     participants: u16,
     lineage: NativeField,
 ) -> Result<NativeField, String> {
-    let schedule = schedule_root_native(table, hand, participants, opening, lineage)?;
+    let schedule = round_deal_schedule_root_native(table, hand, participants, opening, lineage)?;
     MainnetV0::hash_psd8(&[
         ConsoleField::new_domain_separator(ROUND_OVERLAY_STATE_DOMAIN),
         opening,
@@ -429,6 +421,73 @@ fn derive_post(witness: &NextHandWitness) -> Result<DerivedNextHand, String> {
         small_blind_seat,
         big_blind_seat,
         first_turn,
+    })
+}
+
+pub fn complete_next_hand_witness(
+    witness: &mut NextHandWitness,
+    manifest_digest: NativeField,
+) -> Result<NextHandStateTransition, String> {
+    if manifest_digest == NativeField::from_u64(0) {
+        return Err("next-hand manifest digest is zero".into());
+    }
+    let derived = derive_post(witness)?;
+    let pre_state = compose_state_root_native(
+        hash_terminal_global_native(&witness.pre_global)?,
+        compute_full_seat_root_native(&witness.pre_seats, witness.pre_global.seat_capacity)?,
+        hash_bet_vector_native(witness.pre_global.seat_capacity, &[0; MAX_SEATS])?,
+    )?;
+    let post_bets = derived.post_seats.map(|seat| seat.bet);
+    let post_state = compose_state_root_native(
+        hash_global_native(&derived.post_global)?,
+        compute_full_seat_root_native(&derived.post_seats, derived.post_global.seat_capacity)?,
+        hash_bet_vector_native(derived.post_global.seat_capacity, &post_bets)?,
+    )?;
+    let pre_lifecycle = hash_terminal_lifecycle_native(&witness.pre_lifecycle)?;
+    let post_lifecycle =
+        hash_lifecycle_native(&derived.post_lifecycle, derived.post_global.seat_capacity)?;
+    let pre_overlay = closed_overlay_native(&witness.pre_lifecycle)?;
+    let reveal_schedule_root = round_deal_schedule_root_native(
+        derived.post_global.table_id,
+        derived.post_global.hand_id,
+        derived.post_global.occupied_mask,
+        witness.overlay_opening_root,
+        witness.deck_lineage_root,
+    )?;
+    let post_overlay = RoundOverlayState {
+        opening_root: witness.overlay_opening_root,
+        economic_state_root: post_state,
+        table_id: derived.post_global.table_id,
+        hand_id: derived.post_global.hand_id,
+        action_index: 0,
+        phase: 1,
+        participant_mask: derived.post_global.occupied_mask,
+        shuffle_mask: derived.post_global.occupied_mask,
+        deck_lineage_root: witness.deck_lineage_root,
+        reveal_schedule_root,
+    };
+    let post_overlay_root = post_overlay.digest(derived.post_global.seat_capacity)?;
+    witness.transition = NextHandTransition {
+        table_id: derived.post_global.table_id,
+        pre_hand_id: witness.pre_global.hand_id,
+        post_hand_id: derived.post_global.hand_id,
+        pre_call_seq: witness.pre_global.call_seq,
+        post_call_seq: 0,
+        pre_state_root: pre_state,
+        post_state_root: post_state,
+        pre_lifecycle_root: pre_lifecycle,
+        post_lifecycle_root: post_lifecycle,
+        pre_overlay_root: pre_overlay,
+        post_overlay_root,
+        timeout_blocks: witness.rules.betting_timeout_blocks,
+        circuit_id: next_hand_circuit_id(),
+        manifest_digest,
+    };
+    Ok(NextHandStateTransition {
+        post_global: derived.post_global,
+        post_seats: derived.post_seats,
+        post_lifecycle: derived.post_lifecycle,
+        post_overlay,
     })
 }
 
@@ -617,7 +676,7 @@ fn schedule_root_circuit(
     lineage: CircuitField,
 ) -> CircuitField {
     E::hash_psd8(&[
-        domain(NEXT_HAND_SCHEDULE_DOMAIN),
+        domain(ROUND_DEAL_SCHEDULE_DOMAIN),
         table,
         hand,
         participants,

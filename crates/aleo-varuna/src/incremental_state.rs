@@ -607,6 +607,51 @@ pub fn compute_full_seat_root_native(
     Ok(level[0])
 }
 
+/// Build the canonical fixed-depth Merkle opening for one seat from the full
+/// Aleo-native table state. Product runtimes use this helper directly so they
+/// never need a parallel seat-tree implementation or an intermediate host
+/// state format.
+pub fn build_state_path_native(
+    seats: &[SeatOpening; MAX_SEATS],
+    seat_capacity: u8,
+    leaf_index: u8,
+) -> Result<StatePath, String> {
+    if !(2..=MAX_SEATS as u8).contains(&seat_capacity) || leaf_index >= seat_capacity {
+        return Err("seat path index is outside the canonical table".into());
+    }
+    if seats[usize::from(seat_capacity)..]
+        .iter()
+        .any(|seat| !seat_is_zero(seat))
+    {
+        return Err("seat tree is not canonically padded".into());
+    }
+    let mut level = Vec::with_capacity(1 << STATE_TREE_DEPTH);
+    for (index, seat) in seats.iter().enumerate() {
+        level.push(if index < usize::from(seat_capacity) {
+            hash_seat_native(index, seat)?
+        } else {
+            padding_leaf_native(index)?
+        });
+    }
+    for index in MAX_SEATS..(1 << STATE_TREE_DEPTH) {
+        level.push(padding_leaf_native(index)?);
+    }
+    let mut index = usize::from(leaf_index);
+    let mut siblings = [NativeField::from_u64(0); STATE_TREE_DEPTH];
+    for (depth, sibling) in siblings.iter_mut().enumerate() {
+        *sibling = level[index ^ 1];
+        level = level
+            .chunks_exact(2)
+            .map(|pair| hash_node_native(depth, pair[0], pair[1]))
+            .collect::<Result<Vec<_>, String>>()?;
+        index /= 2;
+    }
+    Ok(StatePath {
+        leaf_index,
+        siblings,
+    })
+}
+
 pub fn compute_seat_root_native(
     leaf: NativeField,
     path: &StatePath,

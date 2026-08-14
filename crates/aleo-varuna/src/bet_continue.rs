@@ -103,7 +103,7 @@ fn nullifier(public: &BetContinuePublicInputs) -> Result<NativeField, String> {
     MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())
 }
 
-fn derive_post(
+pub fn apply_bet_continue_native(
     witness: &IncrementalContinueWitness,
     amount: u64,
 ) -> Result<(BettingGlobal, SeatOpening, BettingLifecycle), String> {
@@ -233,7 +233,8 @@ pub fn derive_bet_continue_public_inputs(
     if manifest_digest == NativeField::from_u64(0) || fee_config_hash == NativeField::from_u64(0) {
         return Err("deployment identity is zero".into());
     }
-    let (post, actor_post, post_lifecycle) = derive_post(&witness.transition, witness.amount)?;
+    let (post, actor_post, post_lifecycle) =
+        apply_bet_continue_native(&witness.transition, witness.amount)?;
     let (pre_state, post_state, pre_lifecycle, post_lifecycle_root) =
         roots(&witness.transition, &post, &actor_post, &post_lifecycle)?;
     let transition = &witness.async_transition;
@@ -697,7 +698,7 @@ mod tests {
             rules,
         };
         let amount = if short_all_in { 30 } else { 100 };
-        let (post, actor_post, lifecycle) = derive_post(&inner, amount).unwrap();
+        let (post, actor_post, lifecycle) = apply_bet_continue_native(&inner, amount).unwrap();
         let (pre_state, post_state, pre_lifecycle, post_lifecycle) =
             roots(&inner, &post, &actor_post, &lifecycle).unwrap();
         let manifest = NativeField::from_u64(506);
@@ -731,7 +732,7 @@ mod tests {
         let (public, witness) = fixture(false);
         assert_eq!(public.amount, 100);
         assert_eq!(public.stack_debit, 100);
-        let (post, _, _) = derive_post(&witness.transition, witness.amount).unwrap();
+        let (post, _, _) = apply_bet_continue_native(&witness.transition, witness.amount).unwrap();
         assert_eq!(post.min_raise, 100);
         assert_eq!(post.acted_mask, 0b010);
         validate_bet_continue_native(&public, &witness).unwrap();
@@ -742,7 +743,7 @@ mod tests {
     #[test]
     fn short_all_in_bet_reopens_previous_checkers() {
         let (public, witness) = fixture(true);
-        let (post, _, _) = derive_post(&witness.transition, witness.amount).unwrap();
+        let (post, _, _) = apply_bet_continue_native(&witness.transition, witness.amount).unwrap();
         assert_eq!(post.min_raise, 50);
         assert_eq!(post.acted_mask, 0b010);
         assert_eq!(post.matched_mask, 0);

@@ -15,6 +15,12 @@ fn state_kernel_parses_and_owns_exact_aleo_finality() {
 
     for required in [
         "mapping table_head:",
+        "function create_table_v1:",
+        "async create_table_v1 r0 self.signer self.caller into r1;",
+        "assert.eq r2 r1;",
+        "assert.eq r0.pre_seq 0u32;",
+        "assert.eq r0.post_seq 0u32;",
+        "set r0.operator into table_operator[r0.table_id];",
         "value as table_head_state_v1.public;",
         "deadline_height as u32;",
         "last_transition_commitment as field;",
@@ -34,6 +40,10 @@ fn state_kernel_parses_and_owns_exact_aleo_finality() {
         "function commit_timeout_continue_v1:",
         "assert.eq r4.authority_kind 3u8;",
         "gt block.height r6.deadline_height into r8;",
+        "function commit_reveal_complete_v1:",
+        "assert.eq r4.effect_kind 1u8;",
+        "assert.eq r4.authority_kind 3u8;",
+        "assert.eq r6.overlay_status 2u8;",
         "function commit_timeout_terminal_v1:",
         "assert.eq r5.authority_kind 3u8;",
         "gt block.height r7.deadline_height into r9;",
@@ -101,13 +111,14 @@ fn check_continue_verifier_parses_and_forwards_exact_effect() {
         "input r0 as [field; 22u32].private;",
         "2196074316450661477560304497240431909957832112277340986806098728335793966066field",
         "input r2 as signature.private;",
-        "sign.verify r2 r3 r0 into r5;",
-        "assert.eq r0[3u32] r4.arguments[0u32].manifest_digest;",
-        "assert.eq r0[4u32] r4.arguments[0u32].table_id;",
-        "assert.eq r0[20u32] r4.arguments[0u32].transition_commitment;",
-        "assert.eq r0[18u32] r4.arguments[0u32].post_overlay_root;",
-        "assert.eq r0[19u32] r4.arguments[0u32].timeout_blocks;",
-        "snark.verify r8 22u8 r0 r1",
+        "sign.verify r2 r3 r0 into r6;",
+        "input r4 as zgame_poker_state_v1.aleo/head_effect_v1.public;",
+        "assert.eq r0[3u32] r4.manifest_digest;",
+        "assert.eq r0[4u32] r4.table_id;",
+        "assert.eq r0[20u32] r4.transition_commitment;",
+        "assert.eq r0[18u32] r4.post_overlay_root;",
+        "assert.eq r8 r4.timeout_blocks;",
+        "snark.verify r10 22u8 r0 r1",
     ] {
         assert!(
             source.contains(required),
@@ -131,14 +142,14 @@ fn call_continue_verifier_parses_and_forwards_exact_effect() {
         "function apply_call_continue_v1:",
         "input r0 as [field; 23u32].private;",
         "4494705863644933165869688189556392462051418600133838910337539232496309330399field",
-        "sign.verify r2 r3 r0 into r5;",
-        "assert.eq r0[3u32] r4.arguments[0u32].manifest_digest;",
-        "assert.eq r0[4u32] r4.arguments[0u32].table_id;",
-        "assert.eq r0[21u32] r4.arguments[0u32].transition_commitment;",
-        "assert.eq r0[19u32] r4.arguments[0u32].post_overlay_root;",
-        "assert.eq r0[20u32] r4.arguments[0u32].timeout_blocks;",
-        "get call_continue_vk[0u8] into r8;",
-        "snark.verify r8 23u8 r0 r1",
+        "sign.verify r2 r3 r0 into r6;",
+        "assert.eq r0[3u32] r4.manifest_digest;",
+        "assert.eq r0[4u32] r4.table_id;",
+        "assert.eq r0[21u32] r4.transition_commitment;",
+        "assert.eq r0[19u32] r4.post_overlay_root;",
+        "assert.eq r8 r4.timeout_blocks;",
+        "get call_continue_vk[0u8] into r10;",
+        "snark.verify r10 23u8 r0 r1",
     ] {
         assert!(
             source.contains(required),
@@ -159,11 +170,11 @@ fn showdown_ready_rit_verifier_is_independently_keyed() {
         "mapping showdown_ready_rit_vk:",
         "set r13 into showdown_ready_rit_vk[0u8];",
         "function apply_showdown_ready_rit_v1:",
-        "2563107729633599737917162762864339238636600083658522952125552115048995050082field",
-        "get showdown_ready_rit_vk[0u8] into r4;",
-        "snark.verify r4 25u8 r0 r1",
-        "call zgame_poker_state_v1.aleo/commit_showdown_ready_v1 r2 r3 into r4;",
-        "assert.eq r2.arguments[0u32].authority 0field;",
+        "2828320991027485473579011171465525859718341145397755844249561717541563160681field",
+        "get showdown_ready_rit_vk[0u8] into r9;",
+        "snark.verify r9 26u8 r0 r1",
+        "call zgame_poker_state_v1.aleo/commit_showdown_ready_v1 r8 r9 into r10;",
+        "assert.eq r2.authority 0field;",
     ] {
         assert!(
             source.contains(required),
@@ -185,10 +196,10 @@ fn showdown_terminal_rit_verifier_is_independently_keyed_and_atomic() {
         "set r14 into showdown_terminal_rit_vk[0u8];",
         "function apply_showdown_terminal_rit_v1:",
         "2751625434323481196063622576293135158718434120731572714027493519507897316939field",
-        "call zgame_poker_state_v1.aleo/commit_showdown_terminal_v1 r2 r3 into r4;",
-        "get showdown_terminal_rit_vk[0u8] into r4;",
-        "snark.verify r4 29u8 r0 r1",
-        "await r2;",
+        "call zgame_poker_state_v1.aleo/commit_showdown_terminal_v1 r8 r9 into r10;",
+        "get showdown_terminal_rit_vk[0u8] into r9;",
+        "snark.verify r9 29u8 r0 r1",
+        "await r4;",
     ] {
         assert!(
             source.contains(required),
@@ -211,11 +222,12 @@ fn fold_continue_verifier_parses_and_forwards_exact_effect() {
         "function apply_fold_continue_v1:",
         "input r0 as [field; 22u32].private;",
         "4494650651149765053137180229811962860306103056605329934752010674760384078303field",
-        "assert.eq r0[20u32] r4.arguments[0u32].transition_commitment;",
-        "assert.eq r0[18u32] r4.arguments[0u32].post_overlay_root;",
-        "assert.eq r0[19u32] r4.arguments[0u32].timeout_blocks;",
-        "get fold_continue_vk[0u8] into r8;",
-        "snark.verify r8 22u8 r0 r1",
+        "assert.eq r0[20u32] r4.transition_commitment;",
+        "assert.eq r0[18u32] r4.post_overlay_root;",
+        "assert.eq r8 r4.timeout_blocks;",
+        "sign.verify r2 r3 r0 into r6;",
+        "get fold_continue_vk[0u8] into r10;",
+        "snark.verify r10 22u8 r0 r1",
     ] {
         assert!(
             source.contains(required),
@@ -238,11 +250,11 @@ fn bet_continue_verifier_parses_and_forwards_exact_effect() {
         "function apply_bet_continue_v1:",
         "input r0 as [field; 24u32].private;",
         "5130415359571785581192747215076295596261330805187666254750577422426312492917field",
-        "assert.eq r0[22u32] r4.arguments[0u32].transition_commitment;",
-        "assert.eq r0[20u32] r4.arguments[0u32].post_overlay_root;",
-        "assert.eq r0[21u32] r4.arguments[0u32].timeout_blocks;",
-        "get bet_continue_vk[0u8] into r8;",
-        "snark.verify r8 24u8 r0 r1",
+        "assert.eq r0[22u32] r4.transition_commitment;",
+        "assert.eq r0[20u32] r4.post_overlay_root;",
+        "assert.eq r9 r4.timeout_blocks;",
+        "get bet_continue_vk[0u8] into r11;",
+        "snark.verify r11 24u8 r0 r1",
     ] {
         assert!(
             source.contains(required),
@@ -265,13 +277,15 @@ fn raise_continue_verifier_parses_and_forwards_exact_effect() {
         "function apply_raise_continue_v1:",
         "input r0 as [field; 24u32].private;",
         "2185583769112311089616017062770486119997526159349639281096823761637440474098field",
-        "assert.eq r0[3u32] r4.arguments[0u32].manifest_digest;",
-        "assert.eq r0[4u32] r4.arguments[0u32].table_id;",
-        "assert.eq r0[22u32] r4.arguments[0u32].transition_commitment;",
-        "assert.eq r0[20u32] r4.arguments[0u32].post_overlay_root;",
-        "assert.eq r0[21u32] r4.arguments[0u32].timeout_blocks;",
-        "get raise_continue_vk[0u8] into r8;",
-        "snark.verify r8 24u8 r0 r1",
+        "assert.eq r0[3u32] r4.manifest_digest;",
+        "assert.eq r0[4u32] r4.table_id;",
+        "assert.eq r0[22u32] r4.transition_commitment;",
+        "assert.eq r0[20u32] r4.post_overlay_root;",
+        "assert.eq r9 r4.timeout_blocks;",
+        "r0[23u32] 0field into r6 as [field; 25u32];",
+        "sign.verify r2 r3 r6 into r7;",
+        "get raise_continue_vk[0u8] into r11;",
+        "snark.verify r11 24u8 r0 r1",
     ] {
         assert!(
             source.contains(required),
@@ -296,20 +310,85 @@ fn round_advance_verifier_parses_and_atomically_forwards_both_relations() {
         "function apply_check_round_advance_v1:",
         "input r0 as [field; 26u32].private;",
         "input r2 as [field; 20u32].private;",
-        "750978769462983254108876453889213332529001917436738090866509297286523632823field",
-        "5091620825226434344380157886598323865185770551916245948769277240705984973049field",
+        "4284613503852971751481808009751430345220644497924583036700930448435594475432field",
+        "4458557483882083577047481727720391172010558138276198857551543867181754736089field",
         "input r4 as signature.private;",
-        "sign.verify r4 r5 r0 into r7;",
-        "call zgame_poker_state_v1.aleo/commit_round_advance_v1 r6 r7 into r8;",
+        "r0[25u32] 0field into r9 as [field; 27u32];",
+        "sign.verify r4 r5 r9 into r10;",
+        "call zgame_poker_state_v1.aleo/commit_round_advance_v1 r11 r12 into r13;",
         "assert.eq r0[22u32] r2[19u32];",
         "assert.eq r0[24u32] r2[18u32];",
-        "snark.verify r10 26u8 r0 r1",
-        "snark.verify r12 20u8 r2 r3",
-        "await r6;",
+        "snark.verify r15 26u8 r0 r1",
+        "snark.verify r17 20u8 r2 r3",
+        "await r8;",
     ] {
         assert!(
             source.contains(required),
             "missing round verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn call_round_advance_verifier_is_independently_keyed_and_atomically_linked() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping call_round_advance_vk:",
+        "mapping call_round_advance_overlay_vk:",
+        "function init_call_round_v1:",
+        "set r0 into call_round_advance_vk[0u8];",
+        "set r1 into call_round_advance_overlay_vk[0u8];",
+        "function apply_call_round_advance_v1:",
+        "input r0 as [field; 27u32].private;",
+        "input r2 as [field; 20u32].private;",
+        "6943841444289861766136620021518679343915009862583245024857469339754075284299field",
+        "2260799915083884048006833676720419101184487068777321984282587342988773060159field",
+        "sign.verify r4 r5 r0 into r9;",
+        "call zgame_poker_state_v1.aleo/commit_round_advance_v1 r11 r12 into r13;",
+        "assert.eq r0[17u32] r2[12u32];",
+        "assert.eq r0[23u32] r2[19u32];",
+        "assert.eq r0[25u32] r2[18u32];",
+        "snark.verify r14 27u8 r0 r1",
+        "snark.verify r16 20u8 r2 r3",
+        "await r8;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing call round verifier invariant: {required}"
+        );
+    }
+}
+
+#[test]
+fn reveal_complete_verifier_resumes_betting_without_an_external_authority() {
+    let source = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/leo/zgame_poker_betting_v1.aleo"
+    ))
+    .expect("Aleo-native betting verifier");
+    Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
+    for required in [
+        "mapping reveal_complete_vk:",
+        "function init_reveal_complete_v1:",
+        "set r0 into reveal_complete_vk[0u8];",
+        "function apply_reveal_complete_v1:",
+        "input r0 as [field; 26u32].private;",
+        "1302985404350567810857377696471969385519138416478652982376530117129572852103field",
+        "call zgame_poker_state_v1.aleo/commit_reveal_complete_v1 r6 into r7;",
+        "assert.eq r2.authority 0field;",
+        "assert.eq r0[20u32] r2.pre_overlay_root;",
+        "assert.eq r0[21u32] r2.post_overlay_root;",
+        "snark.verify r7 26u8 r0 r1",
+        "await r3;",
+    ] {
+        assert!(
+            source.contains(required),
+            "missing reveal-complete verifier invariant: {required}"
         );
     }
 }
@@ -331,13 +410,14 @@ fn uncontested_terminal_verifier_parses_and_forwards_custody_atomically() {
         "terminal_head_effect_v1;",
         "terminal_receipt_effect_v1;",
         "input r2 as signature.private;",
-        "sign.verify r2 r3 r0 into r5;",
-        "call zgame_poker_state_v1.aleo/commit_terminal_v1 r4 r5 into r6;",
-        "assert.eq r0[24u32] r4.arguments[1u32].custody_commitment;",
-        "assert.eq r0[25u32] r4.arguments[1u32].settlement_commitment;",
-        "assert.eq r0[26u32] r4.arguments[0u32].timeout_blocks;",
-        "snark.verify r8 29u8 r0 r1",
-        "await r4;",
+        "r0[28u32] 0field into r7 as [field; 30u32];",
+        "sign.verify r2 r3 r7 into r8;",
+        "call zgame_poker_state_v1.aleo/commit_terminal_v1 r9 r10 into r11;",
+        "assert.eq r0[24u32] r5.custody_commitment;",
+        "assert.eq r0[25u32] r5.settlement_commitment;",
+        "assert.eq r11 r4.timeout_blocks;",
+        "snark.verify r13 29u8 r0 r1",
+        "await r6;",
     ] {
         assert!(
             source.contains(required),
@@ -359,10 +439,10 @@ fn betting_timeout_verifier_parses_and_owns_authenticated_expiry() {
         "set r8 into betting_timeout_continue_vk[0u8];",
         "function apply_timeout_continue_v1:",
         "4615022676156381687543585770692816880206621259211286650125038380327676990038field",
-        "call zgame_poker_state_v1.aleo/commit_timeout_continue_v1 r2 into r3;",
-        "get betting_timeout_continue_vk[0u8] into r4;",
-        "snark.verify r4 22u8 r0 r1",
-        "await r2;",
+        "call zgame_poker_state_v1.aleo/commit_timeout_continue_v1 r6 into r7;",
+        "get betting_timeout_continue_vk[0u8] into r6;",
+        "snark.verify r6 22u8 r0 r1",
+        "await r3;",
     ] {
         assert!(
             source.contains(required),
@@ -384,11 +464,11 @@ fn betting_timeout_terminal_verifier_is_permissionless_and_atomic() {
         "set r9 into betting_timeout_terminal_vk[0u8];",
         "function apply_timeout_terminal_v1:",
         "3498490032423792931322273838847555480954387760042886507967607738055619686169field",
-        "call zgame_poker_state_v1.aleo/commit_timeout_terminal_v1 r2 r3 into r4;",
-        "assert.eq r0[24u32] r2.arguments[1u32].custody_commitment;",
-        "get betting_timeout_terminal_vk[0u8] into r4;",
-        "snark.verify r4 29u8 r0 r1",
-        "await r2;",
+        "call zgame_poker_state_v1.aleo/commit_timeout_terminal_v1 r7 r8 into r9;",
+        "assert.eq r0[24u32] r3.custody_commitment;",
+        "get betting_timeout_terminal_vk[0u8] into r8;",
+        "snark.verify r8 29u8 r0 r1",
+        "await r4;",
     ] {
         assert!(
             source.contains(required),
@@ -434,11 +514,11 @@ fn next_hand_verifier_crosses_only_an_authenticated_terminal_boundary() {
         "set r10 into next_hand_vk[0u8];",
         "function apply_next_hand_v1:",
         "input r0 as [field; 29u32].private;",
-        "4527295845760670668854292486541022158403906197089757369768595729275788189842field",
-        "call zgame_poker_state_v1.aleo/commit_next_hand_v1 r2 into r3;",
-        "assert.eq r0[24u32] r2.arguments[0u32].overlay_opening_root;",
-        "snark.verify r4 29u8 r0 r1",
-        "await r2;",
+        "6812570454056828602642922786296089244090675108556736935127632998523440450954field",
+        "call zgame_poker_state_v1.aleo/commit_next_hand_v1 r7 into r8;",
+        "assert.eq r0[24u32] r2.overlay_opening_root;",
+        "snark.verify r10 29u8 r0 r1",
+        "await r3;",
     ] {
         assert!(
             betting.contains(required),
@@ -461,16 +541,16 @@ fn showdown_terminal_verifier_is_independently_keyed_and_atomic() {
         "function apply_showdown_terminal_v1:",
         "input r0 as [field; 29u32].private;",
         "13313932744336215547354108929284637242758480382972043500645935275090799858field",
-        "cast r0[13u32] r0[14u32] r0[19u32] r0[20u32] r0[24u32] r0[25u32] into r3 as zgame_poker_state_v1.aleo/showdown_receipt_effect_v1;",
-        "call zgame_poker_state_v1.aleo/commit_showdown_terminal_v1 r2 r3 into r4;",
-        "assert.eq r0[13u32] r2.arguments[1u32].winner_mask;",
-        "assert.eq r0[14u32] r2.arguments[1u32].gross_pot;",
-        "assert.eq r0[19u32] r2.arguments[1u32].ranks_root;",
-        "assert.eq r0[20u32] r2.arguments[1u32].payouts_root;",
-        "assert.eq r0[24u32] r2.arguments[1u32].custody_commitment;",
-        "get showdown_terminal_vk[0u8] into r4;",
-        "snark.verify r4 29u8 r0 r1",
-        "await r2;",
+        "cast r6 r7 r0[19u32] r0[20u32] r0[24u32] r0[25u32] into r9 as zgame_poker_state_v1.aleo/showdown_receipt_effect_v1;",
+        "call zgame_poker_state_v1.aleo/commit_showdown_terminal_v1 r8 r9 into r10;",
+        "assert.eq r5 r3.winner_mask;",
+        "assert.eq r6 r3.gross_pot;",
+        "assert.eq r0[19u32] r3.ranks_root;",
+        "assert.eq r0[20u32] r3.payouts_root;",
+        "assert.eq r0[24u32] r3.custody_commitment;",
+        "get showdown_terminal_vk[0u8] into r9;",
+        "snark.verify r9 29u8 r0 r1",
+        "await r4;",
     ] {
         assert!(
             source.contains(required),
@@ -491,15 +571,16 @@ fn showdown_ready_verifier_advances_the_authenticated_overlay_before_terminal() 
         "mapping showdown_ready_vk:",
         "set r12 into showdown_ready_vk[0u8];",
         "function apply_showdown_ready_v1:",
-        "input r0 as [field; 25u32].private;",
-        "5092244714223111285689941580354500928786500548667024715579132484263926707282field",
+        "input r0 as [field; 26u32].private;",
+        "1372660991312484414881988564313880939162175633345690096408763966542000169927field",
         "ready_overlay_effect_v1;",
-        "call zgame_poker_state_v1.aleo/commit_showdown_ready_v1 r2 r3 into r4;",
-        "assert.eq r2.arguments[0u32].authority 0field;",
-        "assert.eq r0[14u32] r2.arguments[1u32].pre_action_index;",
-        "assert.eq r0[15u32] r2.arguments[1u32].post_action_index;",
-        "snark.verify r4 25u8 r0 r1",
-        "await r2;",
+        "call zgame_poker_state_v1.aleo/commit_showdown_ready_v1 r8 r9 into r10;",
+        "assert.eq r2.authority 0field;",
+        "assert.eq r5 r3.pre_action_index;",
+        "assert.eq r6 r3.post_action_index;",
+        "get showdown_ready_vk[0u8] into r9;",
+        "snark.verify r9 26u8 r0 r1",
+        "await r4;",
     ] {
         assert!(
             source.contains(required),

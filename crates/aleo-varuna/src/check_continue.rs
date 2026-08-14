@@ -98,7 +98,7 @@ fn nullifier(public: &CheckContinuePublicInputs) -> Result<NativeField, String> 
     MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())
 }
 
-fn derive_post(
+pub fn apply_check_continue_native(
     witness: &IncrementalContinueWitness,
 ) -> Result<(BettingGlobal, BettingLifecycle), String> {
     witness.pre_global.validate()?;
@@ -187,7 +187,7 @@ pub fn derive_check_continue_public_inputs(
     if manifest_digest == NativeField::from_u64(0) || fee_config_hash == NativeField::from_u64(0) {
         return Err("deployment identity is zero".into());
     }
-    let (post, post_lifecycle) = derive_post(&witness.transition)?;
+    let (post, post_lifecycle) = apply_check_continue_native(&witness.transition)?;
     let (pre_state, post_state, pre_lifecycle, post_lifecycle_root) =
         roots(&witness.transition, &post, &post_lifecycle)?;
     let transition = &witness.async_transition;
@@ -593,7 +593,7 @@ mod tests {
             },
             rules,
         };
-        let (post, post_lifecycle) = derive_post(&witness_inner).unwrap();
+        let (post, post_lifecycle) = apply_check_continue_native(&witness_inner).unwrap();
         let (pre_state, post_state, pre_lifecycle, post_lifecycle_root) =
             roots(&witness_inner, &post, &post_lifecycle).unwrap();
         let manifest = NativeField::from_u64(106);

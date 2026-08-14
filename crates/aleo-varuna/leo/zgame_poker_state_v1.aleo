@@ -222,18 +222,60 @@ finalize register_relation_binding_v1:
     or r12 r13 into r14;
     is.eq r2 4u8 into r15;
     or r14 r15 into r16;
-    assert.eq r16 true;
-    is.eq r3 1u8 into r17;
-    is.eq r3 2u8 into r18;
-    or r17 r18 into r19;
-    is.eq r3 3u8 into r20;
+    is.eq r2 5u8 into r17;
+    or r16 r17 into r18;
+    assert.eq r18 true;
+    is.eq r3 1u8 into r19;
+    is.eq r3 2u8 into r20;
     or r19 r20 into r21;
-    assert.eq r21 true;
-    get.or_use relation_binding_set[r0] false into r22;
-    assert.eq r22 false;
-    cast r1 r2 r3 r4 into r23 as relation_binding_v1;
-    set r23 into relation_binding[r0];
+    is.eq r3 3u8 into r22;
+    or r21 r22 into r23;
+    assert.eq r23 true;
+    get.or_use relation_binding_set[r0] false into r24;
+    assert.eq r24 false;
+    cast r1 r2 r3 r4 into r25 as relation_binding_v1;
+    set r25 into relation_binding[r0];
     set true into relation_binding_set[r0];
+
+// Permissionless table creation establishes only the initial committed head.
+// The submitted effect selects the long-lived table operator (normally the
+// backend executor); every later mutation still requires a manifest-bound
+// Varuna relation through one of the verifier programs registered above.
+function create_table_v1:
+    input r0 as genesis_effect_v1.private;
+    async create_table_v1 r0 self.signer self.caller into r1;
+    output r1 as zgame_poker_state_v1.aleo/create_table_v1.future;
+
+finalize create_table_v1:
+    input r0 as genesis_effect_v1.public;
+    input r1 as address.public;
+    input r2 as address.public;
+    get initialized[0u8] into r3;
+    assert.eq r3 true;
+    assert.eq r2 r1;
+    assert.neq r0.circuit_id 0field;
+    assert.neq r0.manifest_digest 0field;
+    assert.neq r0.table_id 0field;
+    assert.eq r0.pre_seq 0u32;
+    assert.eq r0.post_seq 0u32;
+    assert.neq r0.state_root 0field;
+    assert.neq r0.lifecycle_root 0field;
+    assert.neq r0.rules_commitment 0field;
+    assert.neq r0.fee_config_hash 0field;
+    assert.neq r0.post_overlay_root 0field;
+    assert.neq r0.timeout_blocks 0u32;
+    assert.neq r0.transition_commitment 0field;
+    assert.neq r0.nullifier 0field;
+    get.or_use table_exists[r0.table_id] false into r4;
+    assert.eq r4 false;
+    get.or_use spent_nullifier[r0.nullifier] false into r5;
+    assert.eq r5 false;
+    add block.height r0.timeout_blocks into r6;
+    cast r0.state_root r0.lifecycle_root r0.rules_commitment r0.fee_config_hash r0.hand_id r0.post_seq 0u8 0u16 0field r0.post_overlay_root r6 r0.transition_commitment r0.circuit_id r0.manifest_digest into r7 as table_head_state_v1;
+    set true into table_exists[r0.table_id];
+    set r0.operator into table_operator[r0.table_id];
+    set r7 into table_head[r0.table_id];
+    set true into spent_nullifier[r0.nullifier];
 
 function commit_table_genesis_v1:
     input r0 as genesis_effect_v1.private;
@@ -360,6 +402,51 @@ finalize commit_timeout_continue_v1:
     set r11 into table_head[r0.table_id];
     set true into spent_nullifier[r0.nullifier];
 
+function commit_reveal_complete_v1:
+    input r0 as head_effect_v1.private;
+    async commit_reveal_complete_v1 r0 self.caller into r1;
+    output r1 as zgame_poker_state_v1.aleo/commit_reveal_complete_v1.future;
+
+finalize commit_reveal_complete_v1:
+    input r0 as head_effect_v1.public;
+    input r1 as address.public;
+    get initialized[0u8] into r2;
+    assert.eq r2 true;
+    get relation_binding_set[r0.circuit_id] into r3;
+    assert.eq r3 true;
+    get relation_binding[r0.circuit_id] into r4;
+    assert.eq r4.verifier_program r1;
+    assert.eq r4.effect_kind 1u8;
+    assert.eq r4.authority_kind 3u8;
+    assert.eq r4.manifest_digest r0.manifest_digest;
+    assert.eq r0.authority 0field;
+    get table_exists[r0.table_id] into r5;
+    assert.eq r5 true;
+    get table_head[r0.table_id] into r6;
+    assert.eq r6.hand_id r0.hand_id;
+    assert.eq r6.last_seq r0.pre_seq;
+    add r0.pre_seq 1u32 into r7;
+    assert.eq r7 r0.post_seq;
+    assert.eq r6.state_root r0.pre_state_root;
+    assert.eq r6.lifecycle_root r0.pre_lifecycle_root;
+    assert.eq r6.rules_commitment r0.rules_commitment;
+    assert.eq r6.fee_config_hash r0.fee_config_hash;
+    assert.eq r6.overlay_status 2u8;
+    assert.eq r6.overlay_root r0.pre_overlay_root;
+    assert.eq r0.pre_overlay_root r0.post_overlay_root;
+    assert.neq r0.post_state_root 0field;
+    assert.neq r0.post_lifecycle_root 0field;
+    assert.neq r0.timeout_blocks 0u32;
+    assert.neq r0.transition_commitment 0field;
+    lte block.height r6.deadline_height into r8;
+    assert.eq r8 true;
+    get.or_use spent_nullifier[r0.nullifier] false into r9;
+    assert.eq r9 false;
+    add block.height r0.timeout_blocks into r10;
+    cast r0.post_state_root r0.post_lifecycle_root r6.rules_commitment r6.fee_config_hash r6.hand_id r0.post_seq r6.overlay_status r6.overlay_action r6.overlay_opening_root r0.post_overlay_root r10 r0.transition_commitment r0.circuit_id r0.manifest_digest into r11 as table_head_state_v1;
+    set r11 into table_head[r0.table_id];
+    set true into spent_nullifier[r0.nullifier];
+
 function commit_round_advance_v1:
     input r0 as head_effect_v1.private;
     input r1 as round_overlay_effect_v1.private;
@@ -439,7 +526,7 @@ finalize commit_showdown_ready_v1:
     add r0.pre_seq 1u32 into r8;
     assert.eq r8 r0.post_seq;
     assert.eq r7.state_root r0.pre_state_root;
-    assert.eq r0.pre_state_root r0.post_state_root;
+    assert.neq r0.post_state_root 0field;
     assert.eq r7.lifecycle_root r0.pre_lifecycle_root;
     assert.eq r7.rules_commitment r0.rules_commitment;
     assert.eq r7.fee_config_hash r0.fee_config_hash;

@@ -207,6 +207,13 @@ pub type ShowdownTerminalRitWitness = ShowdownTerminalWitness;
 pub type ShowdownTerminalRitPublicInputs = ShowdownTerminalPublicInputs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowdownTerminalTransition {
+    pub post_global: BettingGlobal,
+    pub post_seats: [SeatOpening; MAX_SEATS],
+    pub post_lifecycle: TerminalLifecycle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShowdownTerminalPublicInputs {
     pub protocol_version: u8,
     pub circuit_id: NativeField,
@@ -276,6 +283,7 @@ impl ShowdownTerminalPublicInputs {
 #[derive(Debug, Clone)]
 struct DerivedShowdown {
     post_global: BettingGlobal,
+    post_seats: [SeatOpening; MAX_SEATS],
     post_lifecycle_value: TerminalLifecycle,
     winner_mask: u16,
     gross: u64,
@@ -946,6 +954,7 @@ fn derive_showdown(
     let post_overlay = closed_overlay(pre.table_id, pre.hand_id, post_global.call_seq, settlement)?;
     Ok(DerivedShowdown {
         post_global,
+        post_seats,
         post_lifecycle_value: expected_lifecycle,
         winner_mask,
         gross: contribution_sum,
@@ -1040,7 +1049,7 @@ pub fn derive_showdown_terminal_public_inputs(
 pub fn complete_showdown_terminal_witness(
     witness: &mut ShowdownTerminalWitness,
     manifest_digest: NativeField,
-) -> Result<(), String> {
+) -> Result<ShowdownTerminalTransition, String> {
     if manifest_digest == NativeField::from_u64(0) {
         return Err("showdown manifest is zero".into());
     }
@@ -1061,7 +1070,11 @@ pub fn complete_showdown_terminal_witness(
         circuit_id: showdown_terminal_circuit_id(),
         manifest_digest,
     };
-    Ok(())
+    Ok(ShowdownTerminalTransition {
+        post_global: derived.post_global,
+        post_seats: derived.post_seats,
+        post_lifecycle: derived.post_lifecycle_value,
+    })
 }
 
 pub fn validate_showdown_terminal_native(
@@ -1146,7 +1159,7 @@ pub fn derive_showdown_terminal_rit_public_inputs(
 pub fn complete_showdown_terminal_rit_witness(
     witness: &mut ShowdownTerminalRitWitness,
     manifest_digest: NativeField,
-) -> Result<(), String> {
+) -> Result<ShowdownTerminalTransition, String> {
     if manifest_digest == NativeField::from_u64(0) {
         return Err("RIT showdown manifest is zero".into());
     }
@@ -1167,7 +1180,11 @@ pub fn complete_showdown_terminal_rit_witness(
         circuit_id: showdown_terminal_rit_circuit_id(),
         manifest_digest,
     };
-    Ok(())
+    Ok(ShowdownTerminalTransition {
+        post_global: derived.post_global,
+        post_seats: derived.post_seats,
+        post_lifecycle: derived.post_lifecycle_value,
+    })
 }
 
 pub fn validate_showdown_terminal_rit_native(

@@ -103,7 +103,7 @@ fn nullifier(public: &RaiseContinuePublicInputs) -> Result<NativeField, String> 
     MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())
 }
 
-fn derive_post(
+pub fn apply_raise_continue_native(
     witness: &IncrementalContinueWitness,
     target: u64,
 ) -> Result<(u64, BettingGlobal, SeatOpening, BettingLifecycle), String> {
@@ -242,7 +242,7 @@ pub fn derive_raise_continue_public_inputs(
         return Err("deployment identity is zero".into());
     }
     let (debit, post, actor_post, post_lifecycle) =
-        derive_post(&witness.transition, witness.target_total_bet)?;
+        apply_raise_continue_native(&witness.transition, witness.target_total_bet)?;
     let (pre_state, post_state, pre_lifecycle, post_lifecycle_root) =
         roots(&witness.transition, &post, &actor_post, &post_lifecycle)?;
     let transition = &witness.async_transition;
@@ -707,7 +707,7 @@ mod tests {
             rules,
         };
         let target = if short_all_in { 130 } else { 200 };
-        let (_, post, actor_post, lifecycle) = derive_post(&inner, target).unwrap();
+        let (_, post, actor_post, lifecycle) = apply_raise_continue_native(&inner, target).unwrap();
         let (pre_state, post_state, pre_lifecycle, post_lifecycle) =
             roots(&inner, &post, &actor_post, &lifecycle).unwrap();
         let manifest = NativeField::from_u64(306);
@@ -741,7 +741,8 @@ mod tests {
         let (public, witness) = fixture(false);
         assert_eq!(public.target_total_bet, 200);
         assert_eq!(public.stack_debit, 100);
-        let (_, post, _, _) = derive_post(&witness.transition, witness.target_total_bet).unwrap();
+        let (_, post, _, _) =
+            apply_raise_continue_native(&witness.transition, witness.target_total_bet).unwrap();
         assert_eq!(post.min_raise, 100);
         assert_eq!(post.acted_mask, 0b001);
         validate_raise_continue_native(&public, &witness).unwrap();
@@ -752,7 +753,8 @@ mod tests {
     #[test]
     fn short_all_in_does_not_reopen_raise_rights() {
         let (public, witness) = fixture(true);
-        let (_, post, _, _) = derive_post(&witness.transition, witness.target_total_bet).unwrap();
+        let (_, post, _, _) =
+            apply_raise_continue_native(&witness.transition, witness.target_total_bet).unwrap();
         assert_eq!(post.min_raise, 50);
         assert_eq!(post.acted_mask, 0b011);
         assert_eq!(post.matched_mask, 0);

@@ -14,17 +14,120 @@ Aleo-native tentative state
   -> confirmed state
 ```
 
+Product gameplay now starts in `aleo-game`: its table state is the exact
+`BettingGlobal` / `SeatOpening` / lifecycle opening consumed by the relations.
+There is no `poker_l1::TexasPokerTable` compatibility projection. The
+`aleo-service` crate packages those native transitions into durable coordinator
+payloads and tentative-state artifacts.
+`aleo-prover` now owns the migrated fixed-key worker core: it loads
+manifest-authenticated PK artifacts, decodes the native witness codecs, builds
+the relation assignment, and emits the exact parent/overlay Varuna proof bytes.
+The server can run those workers on dedicated OS threads against the durable
+coordinator repository; proving happens outside the coordinator lock and every
+result is committed through the persisted lease fence. `/api/aleo/proving`
+reports each configured worker's state, completed jobs and last error.
+The server persists its Aleo-native `Betting` / `Reveal` / `Ready` /
+`Terminal` phase snapshots under `ZGAME_ALEO_DATA_DIR/game/`. On restart it
+reconciles those snapshots against the coordinator's authenticated tentative
+head and restores the exact relation-produced state artifact; no legacy
+`proving_service` state schema or host-game mapping is loaded.
+
+The public product surfaces now also live in this repository:
+
+- `aleo-mental-poker` is the shared Aleo-native BLS12-377 browser/service
+  protocol implementation.
+- `web/client-wasm-aleo` exports its browser bindings and produces the actual
+  `.wasm` consumed by Vite.
+- `zgame-aleo-server` exposes one-time Aleo wallet challenge/session endpoints.
+- `web/app` uses the official Leo and Shield adapters, authenticates the exact
+  challenge bytes, and initializes a wallet-bound native protocol key in WASM.
+
+Build and verify these surfaces with:
+
+```bash
+cargo test --workspace
+wasm-pack build --target web --release web/client-wasm-aleo
+cd web/app && pnpm install && pnpm test && pnpm build
+```
+
+The browser wallet/WASM smoke flow has been verified locally with two isolated
+mock wallet identities. The Rust product core now executes a direct Aleo-native
+happy path from preflop through flop/turn/river, ShowdownReady, terminal
+settlement, and NextHand; each boundary has a durable witness/state codec,
+service admission builder, and fixed-key prover dispatch. The production worker
+loop and deployment manifest CLI now live here as well. This is not yet
+evidence of a complete Testnet poker hand: product action routes, custody
+submission, and finalized Aleo transactions still need to be exercised against
+a deployed program before
+Testnet completion can be claimed.
+
+Deployment-only key generation now creates its canonical Aleo-native payload
+sidecars directly from the authoritative `aleo-game` state machine. It writes
+payloads and keys into brand-new directories, so the online server never loads
+the universal SRS or replaces a fixed key:
+
+```bash
+cargo run -p aleo-deployment --bin deployment_programs -- \
+  /secure/new-program-bundle
+cargo run -p aleo-prover --features keygen-fixtures --bin native_key_tool -- \
+  fixtures /secure/new-payload-directory
+cargo run -p aleo-prover --bin native_key_tool -- \
+  generate /secure/new-key-directory /secure/new-payload-directory/*.borsh
+cargo run -p aleo-deployment --bin deployment_manifest -- \
+  /secure/new-key-directory /secure/deployment.borsh product
+cargo run -p aleo-deployment --bin deployment_bootstrap -- \
+  /secure/deployment.borsh /secure/new-key-directory /secure/bootstrap-plan.txt
+```
+
+`deployment_programs` exports the two canonical Aleo instruction programs in
+their required deployment order (state first, betting second), validates the
+program IDs/import graph with snarkVM, and writes their authenticated digests.
+These are AVM `.aleo` artifacts, not a synthetic Leo source translation. The
+deployment manifest commits the same canonical program digests, so a manifest
+cannot authenticate a different state kernel or betting wrapper under the same
+program names.
+
+The output is also a Leo 4.2 deployment package. The helper program exists only
+to make Leo load the two local AVM dependencies and must always be skipped:
+
+```bash
+./scripts/verify-deployment-package.sh
+leo build --path /secure/new-program-bundle --network testnet
+leo deploy --path /secure/new-program-bundle \
+  --skip zgame_deploy_helper_v1 \
+  --network testnet \
+  --endpoint "$ZGAME_ALEO_RPC_URL" \
+  --private-key "$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY" \
+  --save /secure/new-deployment-transactions \
+  --yes
+```
+
+Omit `--broadcast` first so the two exact deployment transactions can be
+inspected and persisted. Re-run with `--broadcast` only after checking the fee,
+program digests and deployment order.
+
+The manifest command prints the exact artifact digest required by
+`ZGAME_ALEO_DEPLOYMENT_DIGEST`. `product` is the default and contains the 14
+relations actually hosted by the current worker. The generated bootstrap plan
+contains the exact 673-byte VK arrays, Testnet initialization calls, derived
+betting-program address, per-relation state bindings, expected mapping checks,
+and server environment values. Configure only the relations hosted by the
+process in `ZGAME_ALEO_PROVER_RELATIONS`; each configured relation owns a
+long-lived thread and decoded proving key. `BettingTimeoutContinue` and
+`BettingTimeoutTerminal` remain protocol-reserved and are deliberately absent
+until the product has an authenticated finalized-height timeout route.
+
 This workspace intentionally has no dependency on zchain, Stwo,
-`poker_texas_air`, or `poker_l1`. A future zchain integration must consume the
-public Aleo boundary instead of becoming part of the proof or finality trust
-model.
+`poker_texas_air`, or `poker_l1`; they are outside the product, proof, and
+finality model.
 
 The first extracted crate, `aleo-finality`, owns the protocol-independent
 bounded asynchronous state machine. Circuit and transaction adapters are
 layered around it rather than embedded into it.
 
 The current Aleo-native relation set contains independently keyed Check, Call,
-Raise, Bet, Fold, `Check × RoundAdvance`, single-runout and run-it-twice
+Raise, Bet, Fold, uncontested-fold terminal, `Check × RoundAdvance`,
+`Call × RoundAdvance`, single-runout and run-it-twice
 ShowdownReady, terminal settlement and NextHand relations. NextHand now commits
 a complete private 52-card permutation before betting begins. Both
 ShowdownReady variants are bounded asynchronous transitions that derive every
@@ -80,6 +183,17 @@ one-shot player authorization embedded in actor-bound payloads. That call
 generates the outer Aleo execution proof and is intentionally excluded from
 normal tests; VM/storage initialization and RPC selection remain deployment
 responsibilities rather than hidden coordinator side effects.
+
+For hosts that do not embed a synchronized VM, `aleo-runtime` also provides a
+durable Leo CLI path. Leo generates the exact signed transaction JSON without
+broadcasting it; the coordinator persists that JSON in its outbox before an
+Explorer broadcaster sends it. Restart retries reuse the same transaction
+bytes, while the Explorer observer checks canonical block inclusion,
+confirmation depth, the exact deployed program/function, the block state root,
+and the complete resulting `table_head`. This keeps the browser responsive:
+the wallet signs the action statement once, Varuna and the outer Aleo execution
+proof run in backend workers, and the UI follows accepted → proving → prepared
+→ submitted → finalized asynchronously.
 
 Terminal settlement remains a separate relation family. It must bind terminal
 economics, overlay closure or READY-showdown material, custody output and the

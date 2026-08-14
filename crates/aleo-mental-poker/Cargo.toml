@@ -1,0 +1,19 @@
+[package]
+name = "aleo-mental-poker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aleo-native BLS12-377 mental-poker protocol"
+
+[features]
+default = ["native"]
+native = []
+wasm = ["snarkvm-console/wasm"]
+
+[dependencies]
+borsh.workspace = true
+hex.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+sha3.workspace = true
+snarkvm-console = { version = "=4.7.3", default-features = false, features = ["network", "types"] }

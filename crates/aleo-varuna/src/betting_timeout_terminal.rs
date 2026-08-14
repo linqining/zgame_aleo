@@ -3,7 +3,8 @@ use snarkvm_console::{network::MainnetV0, types::Field as ConsoleField};
 
 use crate::{
     fold_uncontested_terminal::{
-        FoldUncontestedTerminalPublicInputs, FoldUncontestedTerminalWitness,
+        FoldUncontestedTerminalPublicInputs, FoldUncontestedTerminalStateTransition,
+        FoldUncontestedTerminalWitness, complete_terminal_like_witness,
         derive_terminal_like_public_inputs, evaluate_terminal_like_assignment,
         validate_terminal_like_native,
     },
@@ -21,6 +22,17 @@ pub type BettingTimeoutTerminalWitness = FoldUncontestedTerminalWitness;
 
 pub fn betting_timeout_terminal_circuit_id() -> NativeField {
     ConsoleField::<MainnetV0>::new_domain_separator(BETTING_TIMEOUT_TERMINAL_CIRCUIT_ID_DOMAIN)
+}
+
+pub fn complete_betting_timeout_terminal_witness(
+    witness: &mut BettingTimeoutTerminalWitness,
+    manifest_digest: NativeField,
+) -> Result<FoldUncontestedTerminalStateTransition, String> {
+    complete_terminal_like_witness(
+        witness,
+        manifest_digest,
+        BETTING_TIMEOUT_TERMINAL_CIRCUIT_ID_DOMAIN,
+    )
 }
 
 pub fn derive_betting_timeout_terminal_public_inputs(

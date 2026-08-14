@@ -17,7 +17,10 @@ use crate::{
         hash_rules_native, inject_global, inject_reveal_lifecycle, inject_rules, inject_seats,
         u8_constant,
     },
-    round_advance::{ROUND_OVERLAY_STATE_DOMAIN, ROUND_REVEAL_SCHEDULE_DOMAIN, RoundOverlayState},
+    round_advance::{
+        ROUND_DEAL_SCHEDULE_DOMAIN, ROUND_OVERLAY_STATE_DOMAIN, RoundOverlayState,
+        round_deal_schedule_root_native,
+    },
     showdown::{
         NO_CARD, SHOWDOWN_READY_CARDS_DOMAIN, SHOWDOWN_READY_OVERLAY_DOMAIN, ShowdownReadyOpening,
     },
@@ -27,18 +30,25 @@ use crate::{
 };
 
 pub const PROTOCOL_VERSION: u8 = 1;
-pub const SHOWDOWN_READY_PUBLIC_INPUT_COUNT: usize = 24;
+pub const SHOWDOWN_READY_PUBLIC_INPUT_COUNT: usize = 25;
 pub const SHOWDOWN_READY_CIRCUIT_ID_DOMAIN: &str =
-    "zgame.aleo.poker.relation.showdown-ready.incremental.async.v1";
+    "zgame.aleo.poker.relation.showdown-ready.incremental.async.v3";
 pub const SHOWDOWN_READY_NULLIFIER_DOMAIN: &str =
-    "zgame.aleo.poker.nullifier.showdown-ready.incremental.async.v1";
+    "zgame.aleo.poker.nullifier.showdown-ready.incremental.async.v3";
 pub const SHOWDOWN_READY_RIT_CIRCUIT_ID_DOMAIN: &str =
-    "zgame.aleo.poker.relation.showdown-ready.run-it-twice.incremental.async.v1";
+    "zgame.aleo.poker.relation.showdown-ready.run-it-twice.incremental.async.v3";
 pub const SHOWDOWN_READY_RIT_NULLIFIER_DOMAIN: &str =
-    "zgame.aleo.poker.nullifier.showdown-ready.run-it-twice.incremental.async.v1";
+    "zgame.aleo.poker.nullifier.showdown-ready.run-it-twice.incremental.async.v3";
 
 pub type ShowdownReadyRitWitness = ShowdownReadyWitness;
 pub type ShowdownReadyRitPublicInputs = ShowdownReadyPublicInputs;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowdownReadyTransition {
+    pub post_global: BettingGlobal,
+    pub post_lifecycle: RevealLifecycle,
+    pub ready: ShowdownReadyOpening,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShowdownReadyWitness {
@@ -61,7 +71,8 @@ pub struct ShowdownReadyPublicInputs {
     pub hand_id: u32,
     pub pre_call_seq: u32,
     pub post_call_seq: u32,
-    pub state_root: NativeField,
+    pub pre_state_root: NativeField,
+    pub post_state_root: NativeField,
     pub pre_lifecycle_root: NativeField,
     pub post_lifecycle_root: NativeField,
     pub rules_root: NativeField,
@@ -90,7 +101,8 @@ impl ShowdownReadyPublicInputs {
             NativeField::from_u32(self.hand_id),
             NativeField::from_u32(self.pre_call_seq),
             NativeField::from_u32(self.post_call_seq),
-            self.state_root,
+            self.pre_state_root,
+            self.post_state_root,
             self.pre_lifecycle_root,
             self.post_lifecycle_root,
             self.rules_root,
@@ -113,7 +125,8 @@ impl ShowdownReadyPublicInputs {
 
 struct DerivedReady {
     ready: ShowdownReadyOpening,
-    state_root: NativeField,
+    pre_state_root: NativeField,
+    post_state_root: NativeField,
     pre_lifecycle_root: NativeField,
     post_lifecycle_root: NativeField,
     pre_overlay_root: NativeField,
@@ -126,28 +139,6 @@ pub fn showdown_ready_circuit_id() -> NativeField {
 
 pub fn showdown_ready_rit_circuit_id() -> NativeField {
     ConsoleField::new_domain_separator(SHOWDOWN_READY_RIT_CIRCUIT_ID_DOMAIN)
-}
-
-fn schedule_root_native(
-    global: &BettingGlobal,
-    lineage: NativeField,
-) -> Result<NativeField, String> {
-    MainnetV0::hash_psd8(&[
-        ConsoleField::new_domain_separator(ROUND_REVEAL_SCHEDULE_DOMAIN),
-        global.table_id,
-        NativeField::from_u32(global.hand_id),
-        NativeField::from_u32(global.call_seq),
-        NativeField::from_u8(global.street),
-        NativeField::from_u16(global.dealt_mask),
-        NativeField::from_u16(global.deck_contributor_mask),
-        NativeField::from_u8(global.community_cards_count),
-        NativeField::from_u8(global.runout_count),
-        NativeField::from_u8(global.shared_prefix_len),
-        NativeField::from_u8(global.second_board_cards_count),
-        NativeField::from_u8(global.cards_dealt),
-        lineage,
-    ])
-    .map_err(|error| error.to_string())
 }
 
 fn derive_cards(
@@ -253,14 +244,28 @@ fn derive_ready(witness: &ShowdownReadyWitness, rit: bool) -> Result<DerivedRead
     {
         return Err("showdown-ready chip conservation is invalid".into());
     }
-    let state_root = compose_state_root_native(
+    let pre_state_root = compose_state_root_native(
         hash_reveal_global_native(&pre)?,
         compute_full_seat_root_native(&witness.seats, pre.seat_capacity)?,
         hash_bet_vector_native(pre.seat_capacity, &[0; MAX_SEATS])?,
     )?;
-    if witness.pre_overlay.economic_state_root != state_root
-        || witness.pre_overlay.reveal_schedule_root
-            != schedule_root_native(&pre, witness.pre_overlay.deck_lineage_root)?
+    let post_global = BettingGlobal {
+        call_seq: pre.call_seq.checked_add(1).ok_or("sequence overflow")?,
+        ..pre
+    };
+    let post_state_root = compose_state_root_native(
+        hash_reveal_global_native(&post_global)?,
+        compute_full_seat_root_native(&witness.seats, post_global.seat_capacity)?,
+        hash_bet_vector_native(post_global.seat_capacity, &[0; MAX_SEATS])?,
+    )?;
+    if witness.pre_overlay.reveal_schedule_root
+        != round_deal_schedule_root_native(
+            pre.table_id,
+            pre.hand_id,
+            pre.dealt_mask,
+            witness.pre_overlay.opening_root,
+            witness.pre_overlay.deck_lineage_root,
+        )?
         || witness.pre_overlay.opening_root
             != deck_opening_root_native(
                 pre.table_id,
@@ -270,7 +275,7 @@ fn derive_ready(witness: &ShowdownReadyWitness, rit: bool) -> Result<DerivedRead
                 &witness.deck,
             )?
     {
-        return Err("showdown-ready overlay is spliced from deck or economic state".into());
+        return Err("showdown-ready overlay is spliced from the deck schedule".into());
     }
     let pre_overlay_root = witness.pre_overlay.digest(pre.seat_capacity)?;
     if witness.pre_lifecycle.action_index != witness.pre_overlay.action_index
@@ -290,7 +295,7 @@ fn derive_ready(witness: &ShowdownReadyWitness, rit: bool) -> Result<DerivedRead
     );
     let ready = ShowdownReadyOpening {
         opening_root: witness.pre_overlay.opening_root,
-        economic_state_root: state_root,
+        economic_state_root: post_state_root,
         table_id: pre.table_id,
         hand_id: pre.hand_id,
         action_index,
@@ -310,7 +315,7 @@ fn derive_ready(witness: &ShowdownReadyWitness, rit: bool) -> Result<DerivedRead
     let expected_post_lifecycle = RevealLifecycle {
         table_id: pre.table_id,
         hand_id: pre.hand_id,
-        call_seq: pre.call_seq.checked_add(1).ok_or("sequence overflow")?,
+        call_seq: post_global.call_seq,
         phase: 5,
         action_index,
         timeout_blocks: witness.rules.reveal_timeout_blocks,
@@ -333,8 +338,8 @@ fn derive_ready(witness: &ShowdownReadyWitness, rit: bool) -> Result<DerivedRead
         || transition.hand_id != pre.hand_id
         || transition.pre_call_seq != pre.call_seq
         || transition.post_call_seq != expected_post_lifecycle.call_seq
-        || transition.pre_state_root != state_root
-        || transition.post_state_root != state_root
+        || transition.pre_state_root != pre_state_root
+        || transition.post_state_root != post_state_root
         || transition.pre_lifecycle_root != pre_lifecycle_root
         || transition.post_lifecycle_root != post_lifecycle_root
         || transition.pre_overlay_root != pre_overlay_root
@@ -345,7 +350,8 @@ fn derive_ready(witness: &ShowdownReadyWitness, rit: bool) -> Result<DerivedRead
     }
     Ok(DerivedReady {
         ready,
-        state_root,
+        pre_state_root,
+        post_state_root,
         pre_lifecycle_root,
         post_lifecycle_root,
         pre_overlay_root,
@@ -374,7 +380,8 @@ pub fn derive_showdown_ready_public_inputs(
         hand_id: transition.hand_id,
         pre_call_seq: transition.pre_call_seq,
         post_call_seq: transition.post_call_seq,
-        state_root: derived.state_root,
+        pre_state_root: derived.pre_state_root,
+        post_state_root: derived.post_state_root,
         pre_lifecycle_root: derived.pre_lifecycle_root,
         post_lifecycle_root: derived.post_lifecycle_root,
         rules_root: witness.pre_global.rules_root,
@@ -395,7 +402,7 @@ pub fn derive_showdown_ready_public_inputs(
     let mut fields = vec![ConsoleField::new_domain_separator(
         SHOWDOWN_READY_NULLIFIER_DOMAIN,
     )];
-    fields.extend(public.to_console_fields()[1..23].iter().copied());
+    fields.extend(public.to_console_fields()[1..24].iter().copied());
     public.nullifier = MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())?;
     Ok(public)
 }
@@ -403,7 +410,7 @@ pub fn derive_showdown_ready_public_inputs(
 pub fn complete_showdown_ready_witness(
     witness: &mut ShowdownReadyWitness,
     manifest_digest: NativeField,
-) -> Result<(), String> {
+) -> Result<ShowdownReadyTransition, String> {
     let pre = witness.pre_global;
     let action = witness
         .pre_overlay
@@ -411,14 +418,23 @@ pub fn complete_showdown_ready_witness(
         .checked_add(1)
         .ok_or("showdown-ready action overflow")?;
     let (holes, board, second_board) = derive_cards(&witness.deck, pre.dealt_mask, None);
-    let state_root = compose_state_root_native(
+    let pre_state_root = compose_state_root_native(
         hash_reveal_global_native(&pre)?,
         compute_full_seat_root_native(&witness.seats, pre.seat_capacity)?,
         hash_bet_vector_native(pre.seat_capacity, &[0; MAX_SEATS])?,
     )?;
+    let post_global = BettingGlobal {
+        call_seq: pre.call_seq.checked_add(1).ok_or("sequence overflow")?,
+        ..pre
+    };
+    let post_state_root = compose_state_root_native(
+        hash_reveal_global_native(&post_global)?,
+        compute_full_seat_root_native(&witness.seats, post_global.seat_capacity)?,
+        hash_bet_vector_native(post_global.seat_capacity, &[0; MAX_SEATS])?,
+    )?;
     let ready = ShowdownReadyOpening {
         opening_root: witness.pre_overlay.opening_root,
-        economic_state_root: state_root,
+        economic_state_root: post_state_root,
         table_id: pre.table_id,
         hand_id: pre.hand_id,
         action_index: action,
@@ -433,7 +449,7 @@ pub fn complete_showdown_ready_witness(
     witness.post_lifecycle = RevealLifecycle {
         table_id: pre.table_id,
         hand_id: pre.hand_id,
-        call_seq: pre.call_seq.checked_add(1).ok_or("sequence overflow")?,
+        call_seq: post_global.call_seq,
         phase: 5,
         action_index: action,
         timeout_blocks: witness.rules.reveal_timeout_blocks,
@@ -444,8 +460,8 @@ pub fn complete_showdown_ready_witness(
         hand_id: pre.hand_id,
         pre_call_seq: pre.call_seq,
         post_call_seq: witness.post_lifecycle.call_seq,
-        pre_state_root: state_root,
-        post_state_root: state_root,
+        pre_state_root,
+        post_state_root,
         pre_lifecycle_root: hash_reveal_lifecycle_native(&witness.pre_lifecycle)?,
         post_lifecycle_root: hash_reveal_lifecycle_native(&witness.post_lifecycle)?,
         pre_overlay_root: witness.pre_overlay.digest(pre.seat_capacity)?,
@@ -454,7 +470,11 @@ pub fn complete_showdown_ready_witness(
         circuit_id: showdown_ready_circuit_id(),
         manifest_digest,
     };
-    Ok(())
+    Ok(ShowdownReadyTransition {
+        post_global,
+        post_lifecycle: witness.post_lifecycle,
+        ready,
+    })
 }
 
 pub fn derive_showdown_ready_rit_public_inputs(
@@ -478,7 +498,8 @@ pub fn derive_showdown_ready_rit_public_inputs(
         hand_id: transition.hand_id,
         pre_call_seq: transition.pre_call_seq,
         post_call_seq: transition.post_call_seq,
-        state_root: derived.state_root,
+        pre_state_root: derived.pre_state_root,
+        post_state_root: derived.post_state_root,
         pre_lifecycle_root: derived.pre_lifecycle_root,
         post_lifecycle_root: derived.post_lifecycle_root,
         rules_root: witness.pre_global.rules_root,
@@ -501,7 +522,7 @@ pub fn derive_showdown_ready_rit_public_inputs(
     let mut fields = vec![ConsoleField::new_domain_separator(
         SHOWDOWN_READY_RIT_NULLIFIER_DOMAIN,
     )];
-    fields.extend(public.to_console_fields()[1..23].iter().copied());
+    fields.extend(public.to_console_fields()[1..24].iter().copied());
     public.nullifier = MainnetV0::hash_psd8(&fields).map_err(|error| error.to_string())?;
     Ok(public)
 }
@@ -509,7 +530,7 @@ pub fn derive_showdown_ready_rit_public_inputs(
 pub fn complete_showdown_ready_rit_witness(
     witness: &mut ShowdownReadyRitWitness,
     manifest_digest: NativeField,
-) -> Result<(), String> {
+) -> Result<ShowdownReadyTransition, String> {
     let pre = witness.pre_global;
     if pre.runout_count != 2 || pre.second_board_cards_count != 5 {
         return Err("RIT READY completion requires two complete boards".into());
@@ -521,14 +542,23 @@ pub fn complete_showdown_ready_rit_witness(
         .ok_or("showdown-ready action overflow")?;
     let (holes, board, second_board) =
         derive_cards(&witness.deck, pre.dealt_mask, Some(pre.shared_prefix_len));
-    let state_root = compose_state_root_native(
+    let pre_state_root = compose_state_root_native(
         hash_reveal_global_native(&pre)?,
         compute_full_seat_root_native(&witness.seats, pre.seat_capacity)?,
         hash_bet_vector_native(pre.seat_capacity, &[0; MAX_SEATS])?,
     )?;
+    let post_global = BettingGlobal {
+        call_seq: pre.call_seq.checked_add(1).ok_or("sequence overflow")?,
+        ..pre
+    };
+    let post_state_root = compose_state_root_native(
+        hash_reveal_global_native(&post_global)?,
+        compute_full_seat_root_native(&witness.seats, post_global.seat_capacity)?,
+        hash_bet_vector_native(post_global.seat_capacity, &[0; MAX_SEATS])?,
+    )?;
     let ready = ShowdownReadyOpening {
         opening_root: witness.pre_overlay.opening_root,
-        economic_state_root: state_root,
+        economic_state_root: post_state_root,
         table_id: pre.table_id,
         hand_id: pre.hand_id,
         action_index: action,
@@ -543,7 +573,7 @@ pub fn complete_showdown_ready_rit_witness(
     witness.post_lifecycle = RevealLifecycle {
         table_id: pre.table_id,
         hand_id: pre.hand_id,
-        call_seq: pre.call_seq.checked_add(1).ok_or("sequence overflow")?,
+        call_seq: post_global.call_seq,
         phase: 5,
         action_index: action,
         timeout_blocks: witness.rules.reveal_timeout_blocks,
@@ -554,8 +584,8 @@ pub fn complete_showdown_ready_rit_witness(
         hand_id: pre.hand_id,
         pre_call_seq: pre.call_seq,
         post_call_seq: witness.post_lifecycle.call_seq,
-        pre_state_root: state_root,
-        post_state_root: state_root,
+        pre_state_root,
+        post_state_root,
         pre_lifecycle_root: hash_reveal_lifecycle_native(&witness.pre_lifecycle)?,
         post_lifecycle_root: hash_reveal_lifecycle_native(&witness.post_lifecycle)?,
         pre_overlay_root: witness.pre_overlay.digest(pre.seat_capacity)?,
@@ -564,7 +594,11 @@ pub fn complete_showdown_ready_rit_witness(
         circuit_id: showdown_ready_rit_circuit_id(),
         manifest_digest,
     };
-    Ok(())
+    Ok(ShowdownReadyTransition {
+        post_global,
+        post_lifecycle: witness.post_lifecycle,
+        ready,
+    })
 }
 
 pub fn validate_showdown_ready_rit_native(
@@ -619,22 +653,18 @@ fn select_deck(deck: &[U8<E>; DECK_SIZE], index: &U8<E>) -> U8<E> {
 }
 
 fn schedule_root_circuit(
-    global: &crate::incremental_state::CircuitBettingGlobal,
+    table_id: CircuitField,
+    hand_id: CircuitField,
+    participant_mask: CircuitField,
+    opening_root: CircuitField,
     lineage: CircuitField,
 ) -> CircuitField {
     E::hash_psd8(&[
-        domain(ROUND_REVEAL_SCHEDULE_DOMAIN),
-        global.table_id.clone(),
-        global.hand_id.to_field(),
-        global.call_seq.to_field(),
-        global.street.to_field(),
-        global.dealt_mask.to_field(),
-        global.deck_contributor_mask.to_field(),
-        global.community_cards_count.to_field(),
-        global.runout_count.to_field(),
-        global.shared_prefix_len.to_field(),
-        global.second_board_cards_count.to_field(),
-        global.cards_dealt.to_field(),
+        domain(ROUND_DEAL_SCHEDULE_DOMAIN),
+        table_id,
+        hand_id,
+        participant_mask,
+        opening_root,
         lineage,
     ])
 }
@@ -649,7 +679,7 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
             SHOWDOWN_READY_CIRCUIT_ID_DOMAIN
         }),
     );
-    for index in [2, 3, 7, 8, 9, 10, 11, 15, 16, 17, 18, 19, 20, 22, 23] {
+    for index in [2, 3, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 23, 24] {
         assert_true(&public[index].is_not_equal(&CircuitField::zero()));
     }
     let pre = inject_global(&witness.pre_global);
@@ -658,8 +688,8 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
         (pre.table_id.clone(), public[3].clone()),
         (pre.hand_id.to_field(), public[4].clone()),
         (pre.call_seq.to_field(), public[5].clone()),
-        (pre.rules_root.clone(), public[10].clone()),
-        (pre.dealt_mask.to_field(), public[12].clone()),
+        (pre.rules_root.clone(), public[11].clone()),
+        (pre.dealt_mask.to_field(), public[13].clone()),
     ] {
         assert_eq(actual, expected);
     }
@@ -701,10 +731,10 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
     );
     let rules = inject_rules(&witness.rules);
     constrain_rules(&rules);
-    assert_eq(hash_rules(&rules), public[10].clone());
+    assert_eq(hash_rules(&rules), public[11].clone());
     assert_eq(rules.table_id.clone(), pre.table_id.clone());
     assert_eq(rules.max_players.to_field(), pre.seat_capacity.to_field());
-    assert_eq(rules.reveal_timeout_blocks.to_field(), public[21].clone());
+    assert_eq(rules.reveal_timeout_blocks.to_field(), public[22].clone());
     if rit {
         assert_eq(rules.rit_mode.to_field(), constant(1));
     }
@@ -756,20 +786,28 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
         pre.chip_pool.to_field(),
     );
     let zero_bets = (0..MAX_SEATS).map(|_| U64::<E>::zero()).collect::<Vec<_>>();
-    let state = compose_state_root(
+    let pre_state = compose_state_root(
         hash_global(&pre),
         compute_full_seat_root(&seats, &pre.seat_capacity),
         hash_bet_vector(&pre.seat_capacity, &zero_bets),
     );
-    assert_eq(state.clone(), public[7].clone());
+    assert_eq(pre_state.clone(), public[7].clone());
+    let mut post = pre.clone();
+    post.call_seq = pre.call_seq.add_checked(&U32::one());
+    let post_state = compose_state_root(
+        hash_global(&post),
+        compute_full_seat_root(&seats, &post.seat_capacity),
+        hash_bet_vector(&post.seat_capacity, &zero_bets),
+    );
+    assert_eq(post_state.clone(), public[8].clone());
 
     let pre_lifecycle = inject_reveal_lifecycle(&witness.pre_lifecycle);
     assert_eq(pre_lifecycle.table_id.clone(), pre.table_id.clone());
     assert_eq(pre_lifecycle.hand_id.to_field(), pre.hand_id.to_field());
     assert_eq(pre_lifecycle.call_seq.to_field(), pre.call_seq.to_field());
     assert_eq(pre_lifecycle.phase.to_field(), constant(5));
-    assert_eq(pre_lifecycle.timeout_blocks.to_field(), public[21].clone());
-    assert_eq(hash_reveal_lifecycle(&pre_lifecycle), public[8].clone());
+    assert_eq(pre_lifecycle.timeout_blocks.to_field(), public[22].clone());
+    assert_eq(hash_reveal_lifecycle(&pre_lifecycle), public[9].clone());
 
     let opening = CircuitField::new(Mode::Private, witness.pre_overlay.opening_root);
     let economic = CircuitField::new(Mode::Private, witness.pre_overlay.economic_state_root);
@@ -790,22 +828,28 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
     );
     let lineage = CircuitField::new(Mode::Private, witness.pre_overlay.deck_lineage_root);
     let schedule = CircuitField::new(Mode::Private, witness.pre_overlay.reveal_schedule_root);
+    assert_true(&economic.is_not_equal(&CircuitField::zero()));
     for (actual, expected) in [
-        (opening.clone(), public[15].clone()),
-        (economic.clone(), state.clone()),
+        (opening.clone(), public[16].clone()),
         (overlay_table.clone(), pre.table_id.clone()),
         (overlay_hand.to_field(), pre.hand_id.to_field()),
         (phase.to_field(), constant(2)),
         (overlay_participants.to_field(), pre.dealt_mask.to_field()),
         (shuffle.to_field(), pre.dealt_mask.to_field()),
-        (lineage.clone(), public[16].clone()),
-        (schedule.clone(), public[17].clone()),
+        (lineage.clone(), public[17].clone()),
+        (schedule.clone(), public[18].clone()),
     ] {
         assert_eq(actual, expected);
     }
     assert_eq(
         schedule.clone(),
-        schedule_root_circuit(&pre, lineage.clone()),
+        schedule_root_circuit(
+            pre.table_id.clone(),
+            pre.hand_id.to_field(),
+            pre.dealt_mask.to_field(),
+            opening.clone(),
+            lineage.clone(),
+        ),
     );
     let pre_overlay = E::hash_psd8(&[
         domain(ROUND_OVERLAY_STATE_DOMAIN),
@@ -820,8 +864,8 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
         lineage.clone(),
         schedule.clone(),
     ]);
-    assert_eq(action.to_field(), public[13].clone());
-    assert_eq(pre_overlay.clone(), public[19].clone());
+    assert_eq(action.to_field(), public[14].clone());
+    assert_eq(pre_overlay.clone(), public[20].clone());
     assert_eq(pre_lifecycle.action_index.to_field(), action.to_field());
     assert_eq(pre_lifecycle.overlay_root.clone(), pre_overlay.clone());
 
@@ -878,7 +922,7 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
         card_fields.extend(pair.iter().map(U8::to_field));
     }
     let cards_root = E::hash_psd8(&card_fields);
-    assert_eq(cards_root.clone(), public[18].clone());
+    assert_eq(cards_root.clone(), public[19].clone());
     let post_action = action.add_checked(&U16::one());
     let mut post_overlay_fields = vec![
         domain(if rit {
@@ -887,7 +931,7 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
             SHOWDOWN_READY_OVERLAY_DOMAIN
         }),
         opening,
-        state.clone(),
+        post_state.clone(),
         pre.table_id.clone(),
         pre.hand_id.to_field(),
         post_action.to_field(),
@@ -900,8 +944,8 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
     }
     post_overlay_fields.push(cards_root);
     let post_overlay = E::hash_psd8(&post_overlay_fields);
-    assert_eq(post_action.to_field(), public[14].clone());
-    assert_eq(post_overlay.clone(), public[20].clone());
+    assert_eq(post_action.to_field(), public[15].clone());
+    assert_eq(post_overlay.clone(), public[21].clone());
     let post_lifecycle = inject_reveal_lifecycle(&witness.post_lifecycle);
     assert_eq(post_lifecycle.table_id.clone(), pre.table_id.clone());
     assert_eq(post_lifecycle.hand_id.to_field(), pre.hand_id.to_field());
@@ -914,9 +958,9 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
         post_lifecycle.action_index.to_field(),
         post_action.to_field(),
     );
-    assert_eq(post_lifecycle.timeout_blocks.to_field(), public[21].clone());
+    assert_eq(post_lifecycle.timeout_blocks.to_field(), public[22].clone());
     assert_eq(post_lifecycle.overlay_root.clone(), post_overlay.clone());
-    assert_eq(hash_reveal_lifecycle(&post_lifecycle), public[9].clone());
+    assert_eq(hash_reveal_lifecycle(&post_lifecycle), public[10].clone());
     assert_eq(post_lifecycle.call_seq.to_field(), public[6].clone());
 
     let transition = inject_async_transition(&witness.async_transition);
@@ -925,13 +969,13 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
         (transition.hand_id.to_field(), public[4].clone()),
         (transition.pre_call_seq.to_field(), public[5].clone()),
         (transition.post_call_seq.to_field(), public[6].clone()),
-        (transition.pre_state_root.clone(), state.clone()),
-        (transition.post_state_root.clone(), state),
-        (transition.pre_lifecycle_root.clone(), public[8].clone()),
-        (transition.post_lifecycle_root.clone(), public[9].clone()),
+        (transition.pre_state_root.clone(), pre_state),
+        (transition.post_state_root.clone(), post_state),
+        (transition.pre_lifecycle_root.clone(), public[9].clone()),
+        (transition.post_lifecycle_root.clone(), public[10].clone()),
         (transition.pre_overlay_root.clone(), pre_overlay),
         (transition.post_overlay_root.clone(), post_overlay),
-        (transition.timeout_blocks.to_field(), public[21].clone()),
+        (transition.timeout_blocks.to_field(), public[22].clone()),
         (transition.circuit_id.clone(), public[1].clone()),
         (transition.manifest_digest.clone(), public[2].clone()),
     ] {
@@ -939,15 +983,15 @@ fn emit_constraints(public: &[CircuitField], witness: &ShowdownReadyWitness, rit
     }
     assert_eq(
         hash_async_transition_circuit(&transition),
-        public[22].clone(),
+        public[23].clone(),
     );
     let mut nullifier = vec![domain(if rit {
         SHOWDOWN_READY_RIT_NULLIFIER_DOMAIN
     } else {
         SHOWDOWN_READY_NULLIFIER_DOMAIN
     })];
-    nullifier.extend(public[1..23].iter().cloned());
-    assert_eq(E::hash_psd8(&nullifier), public[23].clone());
+    nullifier.extend(public[1..24].iter().cloned());
+    assert_eq(E::hash_psd8(&nullifier), public[24].clone());
 }
 
 pub fn evaluate_showdown_ready_assignment(
@@ -1065,7 +1109,14 @@ mod tests {
         let deck = std::array::from_fn(|index| index as u8);
         let lineage = NativeField::from_u64(4_003);
         let opening = deck_opening_root_native(table, 10, 0b111, lineage, &deck).unwrap();
-        let schedule = schedule_root_native(&pre, lineage).unwrap();
+        let schedule = round_deal_schedule_root_native(
+            pre.table_id,
+            pre.hand_id,
+            pre.dealt_mask,
+            opening,
+            lineage,
+        )
+        .unwrap();
         let pre_overlay = RoundOverlayState {
             opening_root: opening,
             economic_state_root: state,
@@ -1134,9 +1185,14 @@ mod tests {
         )
         .unwrap();
         witness.pre_overlay.economic_state_root = state;
-        witness.pre_overlay.reveal_schedule_root =
-            schedule_root_native(&witness.pre_global, witness.pre_overlay.deck_lineage_root)
-                .unwrap();
+        witness.pre_overlay.reveal_schedule_root = round_deal_schedule_root_native(
+            witness.pre_global.table_id,
+            witness.pre_global.hand_id,
+            witness.pre_global.dealt_mask,
+            witness.pre_overlay.opening_root,
+            witness.pre_overlay.deck_lineage_root,
+        )
+        .unwrap();
         witness.pre_lifecycle.overlay_root = witness.pre_overlay.digest(3).unwrap();
         let manifest = NativeField::from_u64(4_006);
         complete_showdown_ready_rit_witness(&mut witness, manifest).unwrap();
@@ -1160,6 +1216,14 @@ mod tests {
         assert_eq!(holes[2], [2, 5]);
         assert_eq!(board, [6, 7, 8, 9, 10]);
         assert_eq!(second_board, [NO_CARD; 5]);
+        assert_ne!(public.pre_state_root, public.post_state_root);
+        assert_eq!(
+            derive_ready(&witness, false)
+                .unwrap()
+                .ready
+                .economic_state_root,
+            public.post_state_root
+        );
         #[cfg(feature = "r1cs-tests")]
         assert!(evaluate_showdown_ready_assignment(&public, &witness).0);
     }
@@ -1178,6 +1242,11 @@ mod tests {
         assert!(validate_showdown_ready_native(&public, &changed).is_err());
         #[cfg(feature = "r1cs-tests")]
         assert!(!evaluate_showdown_ready_assignment(&public, &changed).0);
+        let mut changed_public = public.clone();
+        changed_public.post_state_root = changed_public.pre_state_root;
+        assert!(validate_showdown_ready_native(&changed_public, &fixture().1).is_err());
+        #[cfg(feature = "r1cs-tests")]
+        assert!(!evaluate_showdown_ready_assignment(&changed_public, &fixture().1).0);
     }
 
     #[test]

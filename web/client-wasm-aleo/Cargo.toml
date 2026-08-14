@@ -1,0 +1,23 @@
+[package]
+name = "client-wasm-aleo"
+version = "0.1.0"
+edition = "2024"
+description = "Aleo-native BLS12-377 mental-poker browser bindings"
+publish = false
+
+# Keep browser-only snarkVM features out of the native workspace feature set.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aleo-mental-poker = { path = "../../crates/aleo-mental-poker", default-features = false, features = ["wasm"] }
+borsh = "1.5"
+wasm-bindgen = "=0.2.122"
+serde_json = "1"
+getrandom = { version = "0.2", features = ["js"] }
+getrandom_0_4 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+rand_core = "0.6"
+hex = "0.4"
+
