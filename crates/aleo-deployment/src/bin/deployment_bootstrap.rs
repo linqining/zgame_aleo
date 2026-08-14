@@ -10,7 +10,7 @@ use std::{
 use aleo_coordinator::{AuthorityPolicy, EffectKind, RelationKind};
 use aleo_deployment::{
     AleoDeploymentManifest, AuthenticatedDeploymentRegistry, BETTING_PROGRAM, PRODUCT_RELATIONS,
-    STATE_PROGRAM,
+    ROUND_PROGRAM, SETTLEMENT_PROGRAM, STATE_PROGRAM, relation_specs,
 };
 use aleo_varuna::NativeField;
 use snarkvm_console::{network::MainnetV0, prelude::FromBytes, program::ProgramID};
@@ -97,6 +97,12 @@ fn render_plan(
     let betting_address = ProgramID::<MainnetV0>::from_str(BETTING_PROGRAM)
         .and_then(|program| program.to_address())
         .map_err(|error| format!("derive betting program address: {error}"))?;
+    let round_address = ProgramID::<MainnetV0>::from_str(ROUND_PROGRAM)
+        .and_then(|program| program.to_address())
+        .map_err(|error| format!("derive round program address: {error}"))?;
+    let settlement_address = ProgramID::<MainnetV0>::from_str(SETTLEMENT_PROGRAM)
+        .and_then(|program| program.to_address())
+        .map_err(|error| format!("derive settlement program address: {error}"))?;
     let mut verifying_keys = BTreeMap::new();
     for relation in &manifest.relations {
         let artifact = registry
@@ -144,9 +150,16 @@ fn render_plan(
         key(RelationKind::RaiseContinue)?,
         key(RelationKind::BetContinue)?,
         key(RelationKind::FoldContinue)?,
+        key(RelationKind::RevealComplete)?,
+    ];
+    let initialize_round = [
         key(RelationKind::CheckRoundAdvance)?,
         overlay_key(RelationKind::CheckRoundAdvance)?,
+        key(RelationKind::CallRoundAdvance)?,
+        overlay_key(RelationKind::CallRoundAdvance)?,
         key(RelationKind::FoldUncontestedTerminal)?,
+    ];
+    let initialize_settlement = [
         verifying_keys
             .get(&RelationKind::BettingTimeoutContinue)
             .map(|bytes| leo_byte_array(bytes))
@@ -161,11 +174,6 @@ fn render_plan(
         key(RelationKind::ShowdownReadyRit)?,
         key(RelationKind::ShowdownTerminalRit)?,
     ];
-    let call_round = [
-        key(RelationKind::CallRoundAdvance)?,
-        overlay_key(RelationKind::CallRoundAdvance)?,
-    ];
-    let reveal = key(RelationKind::RevealComplete)?;
 
     let mut output = String::new();
     output.push_str("# zgame_aleo Testnet bootstrap plan v1\n");
@@ -198,37 +206,51 @@ fn render_plan(
         "# betting_program_digest={}\n\n",
         hex::encode(manifest.betting_program_digest)
     ));
+    output.push_str(&format!(
+        "# round_program_digest={}\n# settlement_program_digest={}\n\n",
+        hex::encode(manifest.round_program_digest),
+        hex::encode(manifest.settlement_program_digest)
+    ));
     output.push_str("# 1. Deploy programs in this order with the same Testnet admin account:\n");
     output.push_str(&format!("#    {STATE_PROGRAM}\n"));
-    output.push_str(&format!("#    {BETTING_PROGRAM}\n\n"));
+    output.push_str(&format!(
+        "#    {BETTING_PROGRAM}\n#    {ROUND_PROGRAM}\n#    {SETTLEMENT_PROGRAM}\n\n"
+    ));
     output.push_str("# 2. Initialize state admin:\n");
     output.push_str(&format!("leo execute {STATE_PROGRAM}::initialize_state_v1 --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n"));
-    output.push_str(
-        "# 3. Initialize verifier keys. The two all-zero arrays are reserved timeout slots;\n",
-    );
-    output.push_str(
-        "#    timeout relations are not registered or hosted by the current product worker.\n",
-    );
     output.push_str(&format!(
         "leo execute {BETTING_PROGRAM}::initialize_betting_v1 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n",
         initialize_betting.join(" ")
     ));
     output.push_str(&format!(
-        "leo execute {BETTING_PROGRAM}::init_call_round_v1 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n",
-        call_round.join(" ")
+        "leo execute {ROUND_PROGRAM}::initialize_round_v1 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n",
+        initialize_round.join(" ")
     ));
     output.push_str(&format!(
-        "leo execute {BETTING_PROGRAM}::init_reveal_complete_v1 {reveal} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n"
+        "leo execute {SETTLEMENT_PROGRAM}::initialize_settlement_v1 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n",
+        initialize_settlement.join(" ")
     ));
-    output.push_str("# 4. Register every parent circuit with the exact betting-program address:\n");
+    output.push_str(&format!(
+        "# 4. Register every parent circuit with its exact verifier-program address.\n"
+    ));
     for relation in &manifest.relations {
         if !PRODUCT_RELATIONS.contains(&relation.relation) {
             continue;
         }
+        let spec = relation_specs()
+            .iter()
+            .find(|spec| spec.relation == relation.relation)
+            .ok_or_else(|| format!("missing relation spec for {:?}", relation.relation))?;
+        let program_address = match spec.leo_program {
+            BETTING_PROGRAM => betting_address,
+            ROUND_PROGRAM => round_address,
+            SETTLEMENT_PROGRAM => settlement_address,
+            other => return Err(format!("unsupported verifier program {other}")),
+        };
         output.push_str(&format!(
             "leo execute {STATE_PROGRAM}::register_relation_binding_v1 {} {} {}u8 {}u8 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n",
             field_text(relation.circuit_id)?,
-            betting_address,
+            program_address,
             effect_code(relation.effect_kind),
             authority_code(relation.authority_policy),
             field_text(relation.manifest_digest)?,
@@ -239,11 +261,9 @@ fn render_plan(
     );
     output.push_str(&format!("#    {STATE_PROGRAM}/initialized[0u8] = true\n"));
     output.push_str(&format!("#    {BETTING_PROGRAM}/initialized[0u8] = true\n"));
+    output.push_str(&format!("#    {ROUND_PROGRAM}/initialized[0u8] = true\n"));
     output.push_str(&format!(
-        "#    {BETTING_PROGRAM}/call_round_initialized[0u8] = true\n"
-    ));
-    output.push_str(&format!(
-        "#    {BETTING_PROGRAM}/reveal_complete_initialized[0u8] = true\n"
+        "#    {SETTLEMENT_PROGRAM}/initialized[0u8] = true\n"
     ));
     for relation in &manifest.relations {
         if PRODUCT_RELATIONS.contains(&relation.relation) {

@@ -41,15 +41,21 @@ fn run() -> Result<(), String> {
     }
 
     let manifest = format!(
-        "schema=2\nsource_format=aleo-instructions\nnetwork={}\ndeployment_order={},{}\nleo_package=.\nleo_skip={}\n{}_digest={}\n{}_digest={}\n",
+        "schema=3\nsource_format=aleo-instructions\nnetwork={}\ndeployment_order={},{},{},{}\nleo_package=.\nleo_skip={}\n{}_digest={}\n{}_digest={}\n{}_digest={}\n{}_digest={}\n",
         DEPLOYMENT_NETWORK,
         programs[0].program_id,
         programs[1].program_id,
+        programs[2].program_id,
+        programs[3].program_id,
         DEPLOY_HELPER_PROGRAM,
         programs[0].program_id,
         hex::encode(programs[0].digest),
         programs[1].program_id,
         hex::encode(programs[1].digest),
+        programs[2].program_id,
+        hex::encode(programs[2].digest),
+        programs[3].program_id,
+        hex::encode(programs[3].digest),
     );
     write_new(&output.join("program-bundle.txt"), manifest.as_bytes())?;
     write_new(
@@ -72,7 +78,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn leo_package_manifest(programs: &[aleo_deployment::CanonicalProgramArtifact; 2]) -> String {
+fn leo_package_manifest(programs: &[aleo_deployment::CanonicalProgramArtifact; 4]) -> String {
     format!(
         concat!(
             "{{\n",
@@ -82,6 +88,18 @@ fn leo_package_manifest(programs: &[aleo_deployment::CanonicalProgramArtifact; 2
             "  \"license\": \"Apache-2.0\",\n",
             "  \"leo\": \"{}\",\n",
             "  \"dependencies\": [\n",
+            "    {{\n",
+            "      \"name\": \"{}\",\n",
+            "      \"location\": \"local\",\n",
+            "      \"path\": \"{}\",\n",
+            "      \"edition\": null\n",
+            "    }},\n",
+            "    {{\n",
+            "      \"name\": \"{}\",\n",
+            "      \"location\": \"local\",\n",
+            "      \"path\": \"{}\",\n",
+            "      \"edition\": null\n",
+            "    }},\n",
             "    {{\n",
             "      \"name\": \"{}\",\n",
             "      \"location\": \"local\",\n",
@@ -104,6 +122,10 @@ fn leo_package_manifest(programs: &[aleo_deployment::CanonicalProgramArtifact; 2
         programs[0].program_id,
         programs[1].program_id,
         programs[1].program_id,
+        programs[2].program_id,
+        programs[2].program_id,
+        programs[3].program_id,
+        programs[3].program_id,
     )
 }
 
@@ -111,7 +133,9 @@ fn leo_deploy_helper_source() -> String {
     format!(
         concat!(
             "// Deployment-only helper. Always pass `--skip zgame_deploy_helper_v1`.\n",
-            "import zgame_poker_betting_v1.aleo;\n\n",
+            "import zgame_poker_betting_v1.aleo;\n",
+            "import zgame_poker_round_v1.aleo;\n",
+            "import zgame_poker_settlement_v1.aleo;\n\n",
             "program {} {{\n",
             "    @noupgrade\n",
             "    constructor() {{}}\n\n",

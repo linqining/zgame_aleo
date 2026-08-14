@@ -79,16 +79,18 @@ cargo run -p aleo-deployment --bin deployment_bootstrap -- \
   /secure/deployment.borsh /secure/new-key-directory /secure/bootstrap-plan.txt
 ```
 
-`deployment_programs` exports the two canonical Aleo instruction programs in
-their required deployment order (state first, betting second), validates the
-program IDs/import graph with snarkVM, and writes their authenticated digests.
+`deployment_programs` exports the four canonical Aleo instruction programs in
+their required deployment order (state, betting, round, settlement), validates
+the program IDs/import graph with snarkVM, and writes their authenticated
+digests. The verifier programs are split so each stays below the Testnet
+2,097,152-variable deployment limit.
 These are AVM `.aleo` artifacts, not a synthetic Leo source translation. The
 deployment manifest commits the same canonical program digests, so a manifest
-cannot authenticate a different state kernel or betting wrapper under the same
+cannot authenticate a different state kernel or verifier wrapper under the same
 program names.
 
 The output is also a Leo 4.2 deployment package. The helper program exists only
-to make Leo load the two local AVM dependencies and must always be skipped:
+to make Leo load the four local AVM dependencies and must always be skipped:
 
 ```bash
 ./scripts/verify-deployment-package.sh
@@ -102,7 +104,7 @@ leo deploy --path /secure/new-program-bundle \
   --yes
 ```
 
-Omit `--broadcast` first so the two exact deployment transactions can be
+Omit `--broadcast` first so the four exact deployment transactions can be
 inspected and persisted. Re-run with `--broadcast` only after checking the fee,
 program digests and deployment order.
 
@@ -110,7 +112,7 @@ The manifest command prints the exact artifact digest required by
 `ZGAME_ALEO_DEPLOYMENT_DIGEST`. `product` is the default and contains the 14
 relations actually hosted by the current worker. The generated bootstrap plan
 contains the exact 673-byte VK arrays, Testnet initialization calls, derived
-betting-program address, per-relation state bindings, expected mapping checks,
+verifier-program addresses, per-relation state bindings, expected mapping checks,
 and server environment values. Configure only the relations hosted by the
 process in `ZGAME_ALEO_PROVER_RELATIONS`; each configured relation owns a
 long-lived thread and decoded proving key. `BettingTimeoutContinue` and

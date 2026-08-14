@@ -20,6 +20,8 @@ cargo run -q --manifest-path "$repo_root/Cargo.toml" \
 
 test -f "$bundle_dir/build/zgame_poker_state_v1/zgame_poker_state_v1.aleo"
 test -f "$bundle_dir/build/zgame_poker_betting_v1/zgame_poker_betting_v1.aleo"
+test -f "$bundle_dir/build/zgame_poker_round_v1/zgame_poker_round_v1.aleo"
+test -f "$bundle_dir/build/zgame_poker_settlement_v1/zgame_poker_settlement_v1.aleo"
 test -f "$bundle_dir/build/zgame_deploy_helper_v1/zgame_deploy_helper_v1.aleo"
 
 echo "Leo deployment package validation passed"
