@@ -9,7 +9,7 @@ use std::{
 
 use aleo_coordinator::{AuthorityPolicy, EffectKind, RelationKind};
 use aleo_deployment::{
-    AleoDeploymentManifest, AuthenticatedDeploymentRegistry, BETTING_PROGRAM, PRODUCT_RELATIONS,
+    AleoDeploymentManifest, AuthenticatedDeploymentRegistry, BETTING_AMOUNT_PROGRAM, BETTING_PROGRAM, PRODUCT_RELATIONS,
     ROUND_PROGRAM, SETTLEMENT_PROGRAM, STATE_PROGRAM, relation_specs,
 };
 use aleo_varuna::NativeField;
@@ -97,6 +97,9 @@ fn render_plan(
     let betting_address = ProgramID::<MainnetV0>::from_str(BETTING_PROGRAM)
         .and_then(|program| program.to_address())
         .map_err(|error| format!("derive betting program address: {error}"))?;
+    let betting_amount_address = ProgramID::<MainnetV0>::from_str(BETTING_AMOUNT_PROGRAM)
+        .and_then(|program| program.to_address())
+        .map_err(|error| format!("derive betting amount program address: {error}"))?;
     let round_address = ProgramID::<MainnetV0>::from_str(ROUND_PROGRAM)
         .and_then(|program| program.to_address())
         .map_err(|error| format!("derive round program address: {error}"))?;
@@ -144,12 +147,14 @@ fn render_plan(
         Ok(leo_byte_array(&artifact.bytes))
     };
     let zero_key = leo_byte_array(&[0u8; VK_BYTES]);
-    let initialize_betting = [
+    let initialize_betting_core = [
         key(RelationKind::CheckContinue)?,
         key(RelationKind::CallContinue)?,
+        key(RelationKind::FoldContinue)?,
+    ];
+    let initialize_betting_amount = [
         key(RelationKind::RaiseContinue)?,
         key(RelationKind::BetContinue)?,
-        key(RelationKind::FoldContinue)?,
         key(RelationKind::RevealComplete)?,
     ];
     let initialize_round = [
@@ -207,6 +212,10 @@ fn render_plan(
         hex::encode(manifest.betting_program_digest)
     ));
     output.push_str(&format!(
+        "# betting_amount_program_digest={}\n\n",
+        hex::encode(manifest.betting_amount_program_digest)
+    ));
+    output.push_str(&format!(
         "# round_program_digest={}\n# settlement_program_digest={}\n\n",
         hex::encode(manifest.round_program_digest),
         hex::encode(manifest.settlement_program_digest)
@@ -214,13 +223,17 @@ fn render_plan(
     output.push_str("# 1. Deploy programs in this order with the same Testnet admin account:\n");
     output.push_str(&format!("#    {STATE_PROGRAM}\n"));
     output.push_str(&format!(
-        "#    {BETTING_PROGRAM}\n#    {ROUND_PROGRAM}\n#    {SETTLEMENT_PROGRAM}\n\n"
+        "#    {BETTING_PROGRAM}\n#    {BETTING_AMOUNT_PROGRAM}\n#    {ROUND_PROGRAM}\n#    {SETTLEMENT_PROGRAM}\n\n"
     ));
     output.push_str("# 2. Initialize state admin:\n");
     output.push_str(&format!("leo execute {STATE_PROGRAM}::initialize_state_v1 --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n"));
     output.push_str(&format!(
-        "leo execute {BETTING_PROGRAM}::initialize_betting_v1 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n",
-        initialize_betting.join(" ")
+        "leo execute {BETTING_PROGRAM}::initialize_betting_core_v1 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n",
+        initialize_betting_core.join(" ")
+    ));
+    output.push_str(&format!(
+        "leo execute {BETTING_AMOUNT_PROGRAM}::initialize_betting_amount_v1 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n",
+        initialize_betting_amount.join(" ")
     ));
     output.push_str(&format!(
         "leo execute {ROUND_PROGRAM}::initialize_round_v1 {} --network testnet --endpoint \"$ZGAME_ALEO_RPC_URL\" --private-key \"$ZGAME_ALEO_EXECUTOR_PRIVATE_KEY\" --broadcast -y\n\n",
@@ -243,6 +256,7 @@ fn render_plan(
             .ok_or_else(|| format!("missing relation spec for {:?}", relation.relation))?;
         let program_address = match spec.leo_program {
             BETTING_PROGRAM => betting_address,
+            BETTING_AMOUNT_PROGRAM => betting_amount_address,
             ROUND_PROGRAM => round_address,
             SETTLEMENT_PROGRAM => settlement_address,
             other => return Err(format!("unsupported verifier program {other}")),
@@ -261,6 +275,7 @@ fn render_plan(
     );
     output.push_str(&format!("#    {STATE_PROGRAM}/initialized[0u8] = true\n"));
     output.push_str(&format!("#    {BETTING_PROGRAM}/initialized[0u8] = true\n"));
+    output.push_str(&format!("#    {BETTING_AMOUNT_PROGRAM}/initialized[0u8] = true\n"));
     output.push_str(&format!("#    {ROUND_PROGRAM}/initialized[0u8] = true\n"));
     output.push_str(&format!(
         "#    {SETTLEMENT_PROGRAM}/initialized[0u8] = true\n"

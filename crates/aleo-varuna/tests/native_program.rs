@@ -102,11 +102,11 @@ fn state_kernel_contains_no_external_chain_or_legacy_identity() {
 fn check_continue_verifier_parses_and_forwards_exact_effect() {
     let source = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/leo/zgame_poker_betting_v1.aleo"
+        "/leo/zgame_poker_betting_core_v1.aleo"
     ))
     .expect("Aleo-native betting verifier");
     let program = Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
-    assert_eq!(program.id().to_string(), "zgame_poker_betting_v1.aleo");
+    assert_eq!(program.id().to_string(), "zgame_poker_betting_core_v1.aleo");
     for required in [
         "input r0 as [field; 22u32].private;",
         "2196074316450661477560304497240431909957832112277340986806098728335793966066field",
@@ -131,7 +131,7 @@ fn check_continue_verifier_parses_and_forwards_exact_effect() {
 fn call_continue_verifier_parses_and_forwards_exact_effect() {
     let source = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/leo/zgame_poker_betting_v1.aleo"
+        "/leo/zgame_poker_betting_core_v1.aleo"
     ))
     .expect("Aleo-native betting verifier");
     Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
@@ -139,7 +139,7 @@ fn call_continue_verifier_parses_and_forwards_exact_effect() {
     assert!(!source.contains("reveal_complete_initialized"));
     for required in [
         "mapping call_continue_vk:",
-        "async initialize_betting_v1 r0 r1 r2 r3 r4 r5 self.caller into r6;",
+        "async initialize_betting_core_v1 r0 r1 r2 into r3;",
         "set true into initialized[0u8];",
         "set r1 into call_continue_vk[0u8];",
         "function apply_call_continue_v1:",
@@ -215,13 +215,13 @@ fn showdown_terminal_rit_verifier_is_independently_keyed_and_atomic() {
 fn fold_continue_verifier_parses_and_forwards_exact_effect() {
     let source = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/leo/zgame_poker_betting_v1.aleo"
+        "/leo/zgame_poker_betting_core_v1.aleo"
     ))
     .expect("Aleo-native betting verifier");
     Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
     for required in [
         "mapping fold_continue_vk:",
-        "set r4 into fold_continue_vk[0u8];",
+        "set r2 into fold_continue_vk[0u8];",
         "function apply_fold_continue_v1:",
         "input r0 as [field; 22u32].private;",
         "4494650651149765053137180229811962860306103056605329934752010674760384078303field",
@@ -243,13 +243,13 @@ fn fold_continue_verifier_parses_and_forwards_exact_effect() {
 fn bet_continue_verifier_parses_and_forwards_exact_effect() {
     let source = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/leo/zgame_poker_betting_v1.aleo"
+        "/leo/zgame_poker_betting_amount_v1.aleo"
     ))
     .expect("Aleo-native betting verifier");
     Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
     for required in [
         "mapping bet_continue_vk:",
-        "set r3 into bet_continue_vk[0u8];",
+        "set r1 into bet_continue_vk[0u8];",
         "function apply_bet_continue_v1:",
         "input r0 as [field; 24u32].private;",
         "5130415359571785581192747215076295596261330805187666254750577422426312492917field",
@@ -270,13 +270,13 @@ fn bet_continue_verifier_parses_and_forwards_exact_effect() {
 fn raise_continue_verifier_parses_and_forwards_exact_effect() {
     let source = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/leo/zgame_poker_betting_v1.aleo"
+        "/leo/zgame_poker_betting_amount_v1.aleo"
     ))
     .expect("Aleo-native betting verifier");
     Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
     for required in [
         "mapping raise_continue_vk:",
-        "set r2 into raise_continue_vk[0u8];",
+        "set r0 into raise_continue_vk[0u8];",
         "function apply_raise_continue_v1:",
         "input r0 as [field; 24u32].private;",
         "2185583769112311089616017062770486119997526159349639281096823761637440474098field",
@@ -371,13 +371,13 @@ fn call_round_advance_verifier_is_independently_keyed_and_atomically_linked() {
 fn reveal_complete_verifier_resumes_betting_without_an_external_authority() {
     let source = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/leo/zgame_poker_betting_v1.aleo"
+        "/leo/zgame_poker_betting_amount_v1.aleo"
     ))
     .expect("Aleo-native betting verifier");
     Program::<MainnetV0>::from_str(&source).expect("parse betting verifier");
     for required in [
         "mapping reveal_complete_vk:",
-        "set r5 into reveal_complete_vk[0u8];",
+        "set r2 into reveal_complete_vk[0u8];",
         "function apply_reveal_complete_v1:",
         "input r0 as [field; 26u32].private;",
         "1302985404350567810857377696471969385519138416478652982376530117129572852103field",

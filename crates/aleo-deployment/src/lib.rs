@@ -45,16 +45,19 @@ use snarkvm_console::{
 use snarkvm_synthesizer_program::Program;
 use thiserror::Error;
 
-pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u16 = 6;
+pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u16 = 7;
 pub const DEPLOYMENT_NETWORK: &str = "mainnet-v0";
-pub const BETTING_PROGRAM: &str = "zgame_poker_betting_v1.aleo";
+pub const BETTING_PROGRAM: &str = "zgame_poker_betting_core_v1.aleo";
+pub const BETTING_AMOUNT_PROGRAM: &str = "zgame_poker_betting_amount_v1.aleo";
 pub const STATE_PROGRAM: &str = "zgame_poker_state_v1.aleo";
 pub const ROUND_PROGRAM: &str = "zgame_poker_round_v1.aleo";
 pub const SETTLEMENT_PROGRAM: &str = "zgame_poker_settlement_v1.aleo";
 pub const STATE_PROGRAM_SOURCE: &str =
     include_str!("../../aleo-varuna/leo/zgame_poker_state_v1.aleo");
 pub const BETTING_PROGRAM_SOURCE: &str =
-    include_str!("../../aleo-varuna/leo/zgame_poker_betting_v1.aleo");
+    include_str!("../../aleo-varuna/leo/zgame_poker_betting_core_v1.aleo");
+pub const BETTING_AMOUNT_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_betting_amount_v1.aleo");
 pub const ROUND_PROGRAM_SOURCE: &str =
     include_str!("../../aleo-varuna/leo/zgame_poker_round_v1.aleo");
 pub const SETTLEMENT_PROGRAM_SOURCE: &str =
@@ -114,26 +117,28 @@ pub struct CanonicalProgramArtifact {
 }
 
 static CANONICAL_PROGRAM_ARTIFACTS: OnceLock<
-    std::result::Result<[CanonicalProgramArtifact; 4], String>,
+    std::result::Result<[CanonicalProgramArtifact; 5], String>,
 > = OnceLock::new();
 
-/// Parses and canonicalizes the four AVM programs that define the product
+/// Parses and canonicalizes the five AVM programs that define the product
 /// deployment. Each verifier program must import exactly the state kernel
 /// owned by this repository.
-pub fn canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 4]> {
+pub fn canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 5]> {
     CANONICAL_PROGRAM_ARTIFACTS
         .get_or_init(|| build_canonical_program_artifacts().map_err(|error| error.to_string()))
         .clone()
         .map_err(DeploymentError::Invalid)
 }
 
-fn build_canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 4]> {
+fn build_canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 5]> {
     let state = canonical_program_artifact(STATE_PROGRAM, STATE_PROGRAM_SOURCE)?;
     let betting = canonical_program_artifact(BETTING_PROGRAM, BETTING_PROGRAM_SOURCE)?;
+    let betting_amount = canonical_program_artifact(BETTING_AMOUNT_PROGRAM, BETTING_AMOUNT_PROGRAM_SOURCE)?;
     let round = canonical_program_artifact(ROUND_PROGRAM, ROUND_PROGRAM_SOURCE)?;
     let settlement = canonical_program_artifact(SETTLEMENT_PROGRAM, SETTLEMENT_PROGRAM_SOURCE)?;
     for (name, source) in [
         (BETTING_PROGRAM, &betting.source),
+        (BETTING_AMOUNT_PROGRAM, &betting_amount.source),
         (ROUND_PROGRAM, &round.source),
         (SETTLEMENT_PROGRAM, &settlement.source),
     ] {
@@ -150,7 +155,7 @@ fn build_canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 4]> 
             )));
         }
     }
-    Ok([state, betting, round, settlement])
+    Ok([state, betting, betting_amount, round, settlement])
 }
 
 fn canonical_program_artifact(
@@ -252,7 +257,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: raise_continue_circuit_id,
             public_input_count: RAISE_CONTINUE_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: BETTING_PROGRAM,
+            leo_program: BETTING_AMOUNT_PROGRAM,
             leo_function: "apply_raise_continue_v1",
             vk_mapping: "raise_continue_vk",
             effect_kind: EffectKind::Continue,
@@ -267,7 +272,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: bet_continue_circuit_id,
             public_input_count: BET_CONTINUE_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: BETTING_PROGRAM,
+            leo_program: BETTING_AMOUNT_PROGRAM,
             leo_function: "apply_bet_continue_v1",
             vk_mapping: "bet_continue_vk",
             effect_kind: EffectKind::Continue,
@@ -337,7 +342,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: reveal_complete_circuit_id,
             public_input_count: REVEAL_COMPLETE_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: BETTING_PROGRAM,
+            leo_program: BETTING_AMOUNT_PROGRAM,
             leo_function: "apply_reveal_complete_v1",
             vk_mapping: "reveal_complete_vk",
             effect_kind: EffectKind::Continue,
@@ -535,6 +540,8 @@ pub struct AleoDeploymentManifest {
     pub state_program_digest: Digest,
     pub betting_program: String,
     pub betting_program_digest: Digest,
+    pub betting_amount_program: String,
+    pub betting_amount_program_digest: Digest,
     pub round_program: String,
     pub round_program_digest: Digest,
     pub settlement_program: String,
@@ -585,6 +592,7 @@ impl AleoDeploymentManifest {
         let [
             state_program,
             betting_program,
+            betting_amount_program,
             round_program,
             settlement_program,
         ] = canonical_program_artifacts()?;
@@ -603,6 +611,8 @@ impl AleoDeploymentManifest {
             state_program_digest: state_program.digest,
             betting_program: BETTING_PROGRAM.into(),
             betting_program_digest: betting_program.digest,
+            betting_amount_program: BETTING_AMOUNT_PROGRAM.into(),
+            betting_amount_program_digest: betting_amount_program.digest,
             round_program: ROUND_PROGRAM.into(),
             round_program_digest: round_program.digest,
             settlement_program: SETTLEMENT_PROGRAM.into(),
@@ -645,6 +655,7 @@ impl AleoDeploymentManifest {
         let [
             state_program,
             betting_program,
+            betting_amount_program,
             round_program,
             settlement_program,
         ] = canonical_program_artifacts()?;
@@ -654,6 +665,8 @@ impl AleoDeploymentManifest {
             || self.state_program_digest != state_program.digest
             || self.betting_program != BETTING_PROGRAM
             || self.betting_program_digest != betting_program.digest
+            || self.betting_amount_program != BETTING_AMOUNT_PROGRAM
+            || self.betting_amount_program_digest != betting_amount_program.digest
             || self.round_program != ROUND_PROGRAM
             || self.round_program_digest != round_program.digest
             || self.settlement_program != SETTLEMENT_PROGRAM
@@ -947,6 +960,7 @@ fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
     let [
         state_program,
         betting_program,
+        betting_amount_program,
         round_program,
         settlement_program,
     ] = canonical_program_artifacts()?;
@@ -993,6 +1007,7 @@ fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
     ];
     append_digest_fields(&mut fields, &state_program.digest);
     append_digest_fields(&mut fields, &betting_program.digest);
+    append_digest_fields(&mut fields, &betting_amount_program.digest);
     append_digest_fields(&mut fields, &round_program.digest);
     append_digest_fields(&mut fields, &settlement_program.digest);
     fields.extend(
@@ -1217,22 +1232,26 @@ mod tests {
 
     #[test]
     fn canonical_program_bundle_is_parseable_ordered_and_digest_bound() {
-        let [state, betting, round, settlement] = canonical_program_artifacts().unwrap();
+        let [state, betting, betting_amount, round, settlement] = canonical_program_artifacts().unwrap();
         assert_eq!(state.program_id, STATE_PROGRAM);
         assert_eq!(betting.program_id, BETTING_PROGRAM);
         assert_ne!(state.digest, [0; 32]);
         assert_ne!(betting.digest, [0; 32]);
+        assert_eq!(betting_amount.program_id, BETTING_AMOUNT_PROGRAM);
+        assert_ne!(betting_amount.digest, [0; 32]);
         assert_ne!(state.digest, betting.digest);
         assert_eq!(round.program_id, ROUND_PROGRAM);
         assert_eq!(settlement.program_id, SETTLEMENT_PROGRAM);
 
         let state_program = Program::<MainnetV0>::from_str(&state.source).unwrap();
         let betting_program = Program::<MainnetV0>::from_str(&betting.source).unwrap();
+        let betting_amount_program = Program::<MainnetV0>::from_str(&betting_amount.source).unwrap();
         let round_program = Program::<MainnetV0>::from_str(&round.source).unwrap();
         let settlement_program = Program::<MainnetV0>::from_str(&settlement.source).unwrap();
         for source in [
             &state.source,
             &betting.source,
+            &betting_amount.source,
             &round.source,
             &settlement.source,
         ] {
@@ -1247,7 +1266,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [STATE_PROGRAM.to_owned()]
         );
-        for program in [round_program, settlement_program] {
+        for program in [betting_amount_program, round_program, settlement_program] {
             assert_eq!(
                 program
                     .imports()
@@ -1264,6 +1283,7 @@ mod tests {
         let manifest = AleoDeploymentManifest::from_product_key_directory(&keys).unwrap();
         assert_eq!(manifest.state_program_digest, state.digest);
         assert_eq!(manifest.betting_program_digest, betting.digest);
+        assert_eq!(manifest.betting_amount_program_digest, betting_amount.digest);
         assert_eq!(manifest.round_program_digest, round.digest);
         assert_eq!(manifest.settlement_program_digest, settlement.digest);
         let _ = fs::remove_dir_all(root);
@@ -1271,12 +1291,14 @@ mod tests {
 
     #[test]
     fn compiled_specs_match_rust_and_leo_abi() {
-        let betting_source = include_str!("../../aleo-varuna/leo/zgame_poker_betting_v1.aleo");
+        let betting_source = BETTING_PROGRAM_SOURCE;
+        let betting_amount_source = BETTING_AMOUNT_PROGRAM_SOURCE;
         let state_source = include_str!("../../aleo-varuna/leo/zgame_poker_state_v1.aleo");
         let round_source = include_str!("../../aleo-varuna/leo/zgame_poker_round_v1.aleo");
         let settlement_source =
             include_str!("../../aleo-varuna/leo/zgame_poker_settlement_v1.aleo");
         Program::<MainnetV0>::from_str(betting_source).expect("parse betting program");
+        Program::<MainnetV0>::from_str(betting_amount_source).expect("parse betting amount program");
         Program::<MainnetV0>::from_str(state_source).expect("parse state program");
         Program::<MainnetV0>::from_str(round_source).expect("parse round program");
         Program::<MainnetV0>::from_str(settlement_source).expect("parse settlement program");
@@ -1285,6 +1307,7 @@ mod tests {
         for spec in relation_specs() {
             let verifier_source = match spec.leo_program {
                 BETTING_PROGRAM => betting_source,
+                BETTING_AMOUNT_PROGRAM => betting_amount_source,
                 ROUND_PROGRAM => round_source,
                 SETTLEMENT_PROGRAM => settlement_source,
                 other => panic!("unknown verifier program {other}"),
