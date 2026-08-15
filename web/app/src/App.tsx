@@ -7,7 +7,7 @@ import {
   type AleoTable,
 } from './api';
 import { initializeProtocolPlayer } from './protocol';
-import { connectedAddress, transactionIdFromWalletResult, walletOptions } from './wallet';
+import { connectedAddress, walletOptions } from './wallet';
 
 const api = new ZgameAleoApi(import.meta.env.VITE_ZGAME_ALEO_API ?? 'http://127.0.0.1:9011');
 
@@ -68,15 +68,10 @@ export function App() {
       setTable(next);
       setTableId(next.id);
       if (next.creation_call) {
-        setStatus('请在钱包确认 Aleo 牌桌创建交易…');
-        const transactionId = transactionIdFromWalletResult(await selectedWallet().execute({
-          program: next.creation_call.program,
-          function: next.creation_call.function,
-          inputs: next.creation_call.inputs,
-        }));
-        const submitted = await api.submitTableCreation(session, next.id, transactionId);
+        setStatus('后端执行器正在签名并广播 Aleo 牌桌创建交易…');
+        const submitted = await api.submitTableCreationByExecutor(session, next.id);
         setTable(submitted.table);
-        setStatus(`牌桌创建交易已广播 ${transactionId.slice(0, 14)}…，等待 Testnet 确认`);
+        setStatus(`牌桌创建交易已广播 ${submitted.transaction_id?.slice(0, 14) ?? ''}…，等待 Testnet 确认`);
         void trackTableCreation(session, next.id);
       } else {
         setStatus('牌桌已创建，可以由当前行动钱包签署动作');

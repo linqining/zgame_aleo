@@ -63,6 +63,12 @@ use snarkvm_console::{
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+/// A Testnet action can spend minutes proving and waiting for inclusion.
+/// Ten blocks causes otherwise valid actions to expire before their execution
+/// transaction is accepted.
+const DEFAULT_BETTING_TIMEOUT_BLOCKS: u32 = 600;
+const DEFAULT_REVEAL_TIMEOUT_BLOCKS: u32 = 900;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
     #[error("missing required environment variable {0}")]
@@ -97,7 +103,10 @@ pub struct ServerConfig {
     pub allowed_origin: String,
     pub session_secret: Vec<u8>,
     pub rpc_url: String,
+    pub inclusion_observer_rpc_url: Option<String>,
     pub minimum_confirmations: u32,
+    pub betting_timeout_blocks: u32,
+    pub reveal_timeout_blocks: u32,
     pub proving: Option<ProvingConfig>,
 }
 
@@ -111,6 +120,7 @@ pub struct ProvingConfig {
     pub poll_interval: Duration,
     pub retry_base_seconds: u64,
     pub retry_max_seconds: u64,
+    pub inclusion_observer_rpc_url: Option<String>,
     pub execution: Option<ExecutionConfig>,
 }
 
@@ -151,11 +161,26 @@ impl ServerConfig {
         .map_err(|_| AuthError::WeakSecret)?;
         let rpc_url = std::env::var("ZGAME_ALEO_RPC_URL")
             .unwrap_or_else(|_| "https://api.explorer.provable.com/v1".into());
+        let inclusion_observer_rpc_url = std::env::var("ZGAME_ALEO_INCLUSION_OBSERVER_RPC_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
         let minimum_confirmations =
             u32::try_from(parse_positive_env("ZGAME_ALEO_MIN_CONFIRMATIONS", 2)?).map_err(
                 |_| ServerError::ProvingConfig("ZGAME_ALEO_MIN_CONFIRMATIONS exceeds u32".into()),
             )?;
-        let proving = ProvingConfig::from_env(&rpc_url, minimum_confirmations)?;
+        let betting_timeout_blocks = parse_timeout_blocks_env(
+            "ZGAME_ALEO_BETTING_TIMEOUT_BLOCKS",
+            DEFAULT_BETTING_TIMEOUT_BLOCKS,
+        )?;
+        let reveal_timeout_blocks = parse_timeout_blocks_env(
+            "ZGAME_ALEO_REVEAL_TIMEOUT_BLOCKS",
+            DEFAULT_REVEAL_TIMEOUT_BLOCKS,
+        )?;
+        let proving = ProvingConfig::from_env(
+            &rpc_url,
+            inclusion_observer_rpc_url.clone(),
+            minimum_confirmations,
+        )?;
         Ok(Self {
             bind_addr,
             network,
@@ -163,14 +188,21 @@ impl ServerConfig {
             allowed_origin,
             session_secret,
             rpc_url,
+            inclusion_observer_rpc_url,
             minimum_confirmations,
+            betting_timeout_blocks,
+            reveal_timeout_blocks,
             proving,
         })
     }
 }
 
 impl ProvingConfig {
-    fn from_env(rpc_url: &str, minimum_confirmations: u32) -> Result<Option<Self>, ServerError> {
+    fn from_env(
+        rpc_url: &str,
+        inclusion_observer_rpc_url: Option<String>,
+        minimum_confirmations: u32,
+    ) -> Result<Option<Self>, ServerError> {
         let manifest = std::env::var_os("ZGAME_ALEO_DEPLOYMENT_MANIFEST");
         let related = [
             "ZGAME_ALEO_DATA_DIR",
@@ -289,6 +321,7 @@ impl ProvingConfig {
             poll_interval: Duration::from_millis(poll_millis),
             retry_base_seconds,
             retry_max_seconds,
+            inclusion_observer_rpc_url,
             execution,
         }))
     }
@@ -314,6 +347,12 @@ fn parse_nonnegative_env(name: &'static str, default: u64) -> Result<u64, Server
         .to_string_lossy()
         .parse::<u64>()
         .map_err(|_| ServerError::ProvingConfig(format!("{name} must be a nonnegative integer")))
+}
+
+fn parse_timeout_blocks_env(name: &'static str, default: u32) -> Result<u32, ServerError> {
+    u32::try_from(parse_positive_env(name, u64::from(default))?).map_err(|_| {
+        ServerError::ProvingConfig(format!("{name} exceeds the maximum Aleo block height"))
+    })
 }
 
 fn parse_relation(value: &str) -> Option<RelationKind> {
@@ -621,8 +660,12 @@ pub struct AppState {
     auth: Arc<WalletAuth>,
     network: AleoNetwork,
     rpc_url: String,
+    inclusion_observer_rpc_url: Option<String>,
     minimum_confirmations: u32,
+    betting_timeout_blocks: u32,
+    reveal_timeout_blocks: u32,
     table_operator: Option<String>,
+    table_creation_execution: Option<ExecutionConfig>,
     game: Arc<Mutex<GameStore>>,
     proving: Option<Arc<ProvingRuntime>>,
 }
@@ -635,6 +678,10 @@ impl AppState {
             .and_then(|proving| proving.execution.as_ref())
             .map(|execution| executor_address(config.network, &execution.private_key))
             .transpose()?;
+        let table_creation_execution = config
+            .proving
+            .as_ref()
+            .and_then(|proving| proving.execution.clone());
         let game_snapshot = config
             .proving
             .as_ref()
@@ -654,8 +701,12 @@ impl AppState {
             )?),
             network: config.network,
             rpc_url: config.rpc_url.clone(),
+            inclusion_observer_rpc_url: config.inclusion_observer_rpc_url.clone(),
             minimum_confirmations: config.minimum_confirmations,
+            betting_timeout_blocks: config.betting_timeout_blocks,
+            reveal_timeout_blocks: config.reveal_timeout_blocks,
             table_operator,
+            table_creation_execution,
             game,
             proving,
         })
@@ -802,6 +853,7 @@ fn start_proving_runtime(
         match network {
             AleoNetwork::Testnet => spawn_submission_worker::<TestnetV0>(
                 execution.clone(),
+                config.inclusion_observer_rpc_url.clone(),
                 Arc::clone(&coordinator),
                 registry.clone(),
                 Arc::clone(status),
@@ -811,6 +863,7 @@ fn start_proving_runtime(
             )?,
             AleoNetwork::Mainnet => spawn_submission_worker::<MainnetV0>(
                 execution.clone(),
+                config.inclusion_observer_rpc_url.clone(),
                 Arc::clone(&coordinator),
                 registry.clone(),
                 Arc::clone(status),
@@ -1051,6 +1104,7 @@ fn run_proving_worker(
 
 fn spawn_submission_worker<N: Network + Send + Sync + 'static>(
     config: ExecutionConfig,
+    inclusion_observer_rpc_url: Option<String>,
     coordinator: Arc<Mutex<CoordinatorService<AuthenticatedDeploymentRegistry>>>,
     registry: AuthenticatedDeploymentRegistry,
     status: Arc<RwLock<SubmissionWorkerStatus>>,
@@ -1066,9 +1120,13 @@ fn spawn_submission_worker<N: Network + Send + Sync + 'static>(
         config.priority_fee_microcredits,
     )
     .map_err(|error| ServerError::ProvingConfig(error.to_string()))?;
-    let rpc =
-        ExplorerAleoRpc::<N>::new(&config.rpc_url, network_name, config.minimum_confirmations)
-            .map_err(|error| ServerError::ProvingConfig(error.to_string()))?;
+    let rpc = ExplorerAleoRpc::<N>::new_with_inclusion_observer(
+        &config.rpc_url,
+        inclusion_observer_rpc_url.as_deref(),
+        network_name,
+        config.minimum_confirmations,
+    )
+    .map_err(|error| ServerError::ProvingConfig(error.to_string()))?;
     thread::Builder::new()
         .name("zgame-aleo-submission".into())
         .spawn(move || {
@@ -1648,6 +1706,10 @@ pub fn router(config: &ServerConfig) -> Result<Router, ServerError> {
             get(get_table_creation).post(submit_table_creation),
         )
         .route(
+            "/api/aleo/tables/:table_id/creation/executor",
+            post(submit_table_creation_by_executor),
+        )
+        .route(
             "/api/aleo/tables/:table_id/actions/preview",
             post(preview_action),
         )
@@ -1880,7 +1942,14 @@ async fn create_table(
         .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
     let nonce = game.next_nonce();
     let deck = shuffled_deck();
-    let betting = local_initial_table_with_deck(state.network, &players, nonce, deck)?;
+    let betting = local_initial_table_with_deck_and_timeouts(
+        state.network,
+        &players,
+        nonce,
+        deck,
+        state.betting_timeout_blocks,
+        state.reveal_timeout_blocks,
+    )?;
     let id = field_hex(betting.global.table_id)?;
     let chain = if state.network == AleoNetwork::Mock {
         TableChainState::Mock
@@ -1909,6 +1978,7 @@ async fn get_table(
     headers: HeaderMap,
 ) -> Result<Json<TableResponse>, ApiError> {
     authorize_headers(&state, &headers)?;
+    let table_id = canonical_table_id(&table_id)?;
     let game = state
         .game
         .lock()
@@ -1927,6 +1997,7 @@ async fn submit_table_creation(
     Json(request): Json<SubmitTableCreationRequest>,
 ) -> Result<Json<TableCreationResponse>, ApiError> {
     let claims = authorize_headers(&state, &headers)?;
+    let table_id = canonical_table_id(&table_id)?;
     validate_transaction_id(state.network, &request.transaction_id)?;
     let mut game = state
         .game
@@ -1968,12 +2039,134 @@ async fn submit_table_creation(
     Ok(Json(response))
 }
 
+/// Creates the permissionless table-genesis transaction with the configured
+/// executor. Genesis deliberately has no player authority: players only sign
+/// their own subsequent betting statements. Keeping this on the server avoids
+/// relying on wallet extensions to parse a large private struct literal.
+async fn submit_table_creation_by_executor(
+    State(state): State<AppState>,
+    Path(table_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<TableCreationResponse>, ApiError> {
+    let claims = authorize_headers(&state, &headers)?;
+    let table_id = canonical_table_id(&table_id)?;
+    let execution = state.table_creation_execution.clone().ok_or_else(|| {
+        ApiError::unavailable("the Aleo executor is not configured for table genesis")
+    })?;
+    let (expected, call) = {
+        let game = state
+            .game
+            .lock()
+            .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
+        let table = game
+            .tables
+            .get(&table_id)
+            .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+        if !table.players.contains(&claims.address) {
+            return Err(ApiError::conflict(
+                "only a player at this table may create its genesis transaction",
+            ));
+        }
+        match &table.chain {
+            TableChainState::Prepared { expected, call } => (*expected, call.clone()),
+            TableChainState::Submitted { .. } | TableChainState::Confirmed { .. } => {
+                return Err(ApiError::conflict(
+                    "table creation has already been submitted",
+                ));
+            }
+            TableChainState::Mock => {
+                return Err(ApiError::conflict(
+                    "mock tables do not use the Aleo executor",
+                ));
+            }
+        }
+    };
+    let network = state.network;
+    let transaction_id = tokio::task::spawn_blocking(move || {
+        execute_table_creation_with_executor(network, execution, call)
+    })
+    .await
+    .map_err(|error| ApiError::unavailable(format!("table genesis task failed: {error}")))??;
+
+    let mut game = state
+        .game
+        .lock()
+        .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
+    let table = game
+        .tables
+        .get_mut(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    match &table.chain {
+        TableChainState::Prepared {
+            expected: current, ..
+        } if current == &expected => {
+            table.chain = TableChainState::Submitted {
+                expected,
+                transaction_id,
+            };
+        }
+        TableChainState::Submitted { .. } | TableChainState::Confirmed { .. } => {
+            return Err(ApiError::conflict(
+                "table creation was submitted concurrently; refresh its status",
+            ));
+        }
+        _ => {
+            return Err(ApiError::conflict(
+                "table creation changed while being signed",
+            ));
+        }
+    }
+    let response = table_creation_response(table)?;
+    game.persist().map_err(ApiError::internal)?;
+    Ok(Json(response))
+}
+
+fn execute_table_creation_with_executor(
+    network: AleoNetwork,
+    execution: ExecutionConfig,
+    call: AleoCallResponse,
+) -> Result<String, ApiError> {
+    macro_rules! execute {
+        ($network:ty, $network_name:literal) => {{
+            let signer = LeoCliExecutionSigner::<$network>::new(
+                &execution.leo_bin,
+                &execution.private_key,
+                $network_name,
+                &execution.rpc_url,
+                execution.priority_fee_microcredits,
+            )
+            .map_err(|error| ApiError::unavailable(error.to_string()))?;
+            let transaction = signer
+                .sign_literal_execution(&call.program, &call.function, &call.inputs)
+                .map_err(|error| ApiError::unavailable(error.to_string()))?;
+            let transaction_id = transaction.transaction_id.clone();
+            let mut rpc = ExplorerAleoRpc::<$network>::new(
+                &execution.rpc_url,
+                $network_name,
+                execution.minimum_confirmations,
+            )
+            .map_err(|error| ApiError::unavailable(error.to_string()))?;
+            rpc.broadcast_exact(&transaction.bytes)
+                .map_err(ApiError::unavailable)?;
+            Ok(transaction_id)
+        }};
+    }
+    match network {
+        AleoNetwork::Testnet => execute!(TestnetV0, "testnet"),
+        AleoNetwork::Mainnet => execute!(MainnetV0, "mainnet"),
+        AleoNetwork::Mock => Err(ApiError::conflict(
+            "mock tables do not use the Aleo executor",
+        )),
+    }
+}
+
 async fn get_table_creation(
     State(state): State<AppState>,
     Path(table_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<TableCreationResponse>, ApiError> {
     authorize_headers(&state, &headers)?;
+    let table_id = canonical_table_id(&table_id)?;
     let pending = {
         let game = state
             .game
@@ -2058,6 +2251,7 @@ async fn preview_action(
     Json(request): Json<ActionRequest>,
 ) -> Result<Json<ActionPreviewResponse>, ApiError> {
     let claims = authorize_headers(&state, &headers)?;
+    let table_id = canonical_table_id(&table_id)?;
     let action = parse_action(&request)?;
     let mut game = state
         .game
@@ -2147,6 +2341,7 @@ async fn submit_action(
     Json(request): Json<SubmitActionRequest>,
 ) -> Result<Json<SubmitActionResponse>, ApiError> {
     let claims = authorize_headers(&state, &headers)?;
+    let table_id = canonical_table_id(&table_id)?;
     let mut game = state
         .game
         .lock()
@@ -2950,29 +3145,38 @@ async fn observe_table_creation(
 ) -> Result<Option<aleo_finality::AleoFinalityObservation>, ApiError> {
     let network = state.network;
     let rpc_url = state.rpc_url.clone();
+    let inclusion_observer_rpc_url = state.inclusion_observer_rpc_url.clone();
     let confirmations = state.minimum_confirmations;
     let transaction_id = transaction_id.to_owned();
     tokio::task::spawn_blocking(move || match network {
-        AleoNetwork::Testnet => {
-            ExplorerAleoRpc::<TestnetV0>::new(&rpc_url, "testnet", confirmations).and_then(|rpc| {
-                rpc.observe_program_transition(
-                    &transaction_id,
-                    table_id,
-                    aleo_runtime::ALEO_STATE_PROGRAM,
-                    "create_table_v1",
-                )
-            })
-        }
-        AleoNetwork::Mainnet => {
-            ExplorerAleoRpc::<MainnetV0>::new(&rpc_url, "mainnet", confirmations).and_then(|rpc| {
-                rpc.observe_program_transition(
-                    &transaction_id,
-                    table_id,
-                    aleo_runtime::ALEO_STATE_PROGRAM,
-                    "create_table_v1",
-                )
-            })
-        }
+        AleoNetwork::Testnet => ExplorerAleoRpc::<TestnetV0>::new_with_inclusion_observer(
+            &rpc_url,
+            inclusion_observer_rpc_url.as_deref(),
+            "testnet",
+            confirmations,
+        )
+        .and_then(|rpc| {
+            rpc.observe_program_transition(
+                &transaction_id,
+                table_id,
+                aleo_runtime::ALEO_STATE_PROGRAM,
+                "create_table_v1",
+            )
+        }),
+        AleoNetwork::Mainnet => ExplorerAleoRpc::<MainnetV0>::new_with_inclusion_observer(
+            &rpc_url,
+            inclusion_observer_rpc_url.as_deref(),
+            "mainnet",
+            confirmations,
+        )
+        .and_then(|rpc| {
+            rpc.observe_program_transition(
+                &transaction_id,
+                table_id,
+                aleo_runtime::ALEO_STATE_PROGRAM,
+                "create_table_v1",
+            )
+        }),
         AleoNetwork::Mock => Err(aleo_runtime::RuntimeError::InvalidRequest(
             "mock tables have no Aleo creation transaction".into(),
         )),
@@ -2988,19 +3192,23 @@ fn local_initial_table(
     players: &[String],
     nonce: u64,
 ) -> Result<BettingTableState, ApiError> {
-    local_initial_table_with_deck(
+    local_initial_table_with_deck_and_timeouts(
         network,
         players,
         nonce,
         std::array::from_fn(|index| index as u8),
+        DEFAULT_BETTING_TIMEOUT_BLOCKS,
+        DEFAULT_REVEAL_TIMEOUT_BLOCKS,
     )
 }
 
-fn local_initial_table_with_deck(
+fn local_initial_table_with_deck_and_timeouts(
     network: AleoNetwork,
     players: &[String],
     nonce: u64,
     deck: [u8; aleo_varuna::DECK_SIZE],
+    betting_timeout_blocks: u32,
+    reveal_timeout_blocks: u32,
 ) -> Result<BettingTableState, ApiError> {
     let table_seed = 50_000u64.saturating_add(nonce);
     let table = if network == AleoNetwork::Mock {
@@ -3023,8 +3231,8 @@ fn local_initial_table_with_deck(
         max_players: 3,
         small_blind: 5,
         big_blind: 10,
-        betting_timeout_blocks: 10,
-        reveal_timeout_blocks: 20,
+        betting_timeout_blocks,
+        reveal_timeout_blocks,
         rit_mode: 0,
         other_rules_root: NativeField::from_u64(table_value.saturating_add(1)),
     };
@@ -3087,7 +3295,7 @@ fn local_initial_table_with_deck(
             street: 2,
             current_turn: 0,
             deadline_subject: 0,
-            timeout_blocks: 10,
+            timeout_blocks: betting_timeout_blocks,
             time_bank_root: NativeField::from_u64(table_value.saturating_add(3)),
         },
         fee_config: FeeConfig {
@@ -3226,6 +3434,25 @@ fn field_hex(field: NativeField) -> Result<String, ApiError> {
     Ok(hex::encode(field_digest(field)?))
 }
 
+/// The coordinator persists table IDs as exact 32-byte little-endian hex,
+/// while Aleo Explorer presents the same value as a `field` literal. HTTP
+/// clients may use either representation.
+fn canonical_table_id(value: &str) -> Result<String, ApiError> {
+    let value = value.trim();
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(value.to_ascii_lowercase());
+    }
+    if value.ends_with("field") {
+        let field = NativeField::from_str(value).map_err(|_| {
+            ApiError::bad_request("table_id must be 32-byte hex or a canonical Aleo field")
+        })?;
+        return field_hex(field);
+    }
+    Err(ApiError::bad_request(
+        "table_id must be 32-byte hex or a canonical Aleo field",
+    ))
+}
+
 fn opaque_digest(parts: &[&[u8]]) -> [u8; 32] {
     let mut hash = Sha256::new();
     for part in parts {
@@ -3273,7 +3500,10 @@ mod tests {
             allowed_origin: "http://localhost:5173".into(),
             session_secret: vec![7; 32],
             rpc_url: "https://api.explorer.provable.com/v1".into(),
+            inclusion_observer_rpc_url: None,
             minimum_confirmations: 2,
+            betting_timeout_blocks: DEFAULT_BETTING_TIMEOUT_BLOCKS,
+            reveal_timeout_blocks: DEFAULT_REVEAL_TIMEOUT_BLOCKS,
             proving: None,
         }
     }
@@ -3545,11 +3775,23 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let state = local_initial_table(AleoNetwork::Testnet, &players, 11).unwrap();
+        assert_eq!(
+            state.rules.betting_timeout_blocks,
+            DEFAULT_BETTING_TIMEOUT_BLOCKS
+        );
+        assert_eq!(
+            state.rules.reveal_timeout_blocks,
+            DEFAULT_REVEAL_TIMEOUT_BLOCKS
+        );
         let operator = &players[0];
         let (expected, call) = table_creation_call(&state, operator, 12).unwrap();
         assert_eq!(call.program, aleo_runtime::ALEO_STATE_PROGRAM);
         assert_eq!(call.function, "create_table_v1");
         assert_eq!(call.inputs.len(), 1);
+        assert!(call.inputs[0].contains(&format!(
+            "timeout_blocks: {}u32",
+            DEFAULT_BETTING_TIMEOUT_BLOCKS
+        )));
         assert!(call.inputs[0].contains(&format!("table_id: {}", state.global.table_id)));
         assert!(call.inputs[0].contains(&format!("operator: {operator}")));
         assert_eq!(expected.logical, state.logical_head().unwrap());
@@ -3569,6 +3811,14 @@ mod tests {
         assert_eq!(response.chain_status, "prepared");
         assert!(response.available_actions.is_empty());
         assert_eq!(response.creation_call.unwrap().function, "create_table_v1");
+    }
+
+    #[test]
+    fn explorer_field_table_id_maps_to_the_coordinator_key() {
+        assert_eq!(
+            canonical_table_id("145045478427176172933208819094996480851field").unwrap(),
+            "53738916ba9a797f3f8c7e9036be1e6d00000000000000000000000000000000"
+        );
     }
 
     #[tokio::test]

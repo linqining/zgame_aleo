@@ -155,6 +155,16 @@ export class ZgameAleoApi {
     });
   }
 
+  submitTableCreationByExecutor(
+    session: AleoSession,
+    tableId: string,
+  ): Promise<AleoTableCreation> {
+    return this.request(`/api/aleo/tables/${encodeURIComponent(tableId)}/creation/executor`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${session.token}` },
+    });
+  }
+
   tableCreation(session: AleoSession, tableId: string): Promise<AleoTableCreation> {
     return this.request(`/api/aleo/tables/${encodeURIComponent(tableId)}/creation`, {
       headers: { Authorization: `Bearer ${session.token}` },

@@ -324,19 +324,45 @@ impl<N: Network> LeoCliExecutionSigner<N> {
         })
     }
 
+    /// Signs one explicit Leo program call without broadcasting it.
+    ///
+    /// This is used for permissionless protocol-maintenance calls such as
+    /// table genesis. The caller owns the exact, already validated literals;
+    /// the signer never accepts a shell command or interpolates an argument.
+    pub fn sign_literal_execution(
+        &self,
+        program: &str,
+        function: &str,
+        inputs: &[String],
+    ) -> Result<SignedTransaction> {
+        self.invoke_literals(program, function, inputs)
+    }
+
     fn invoke(&self, request: &AleoExecutionRequest) -> Result<SignedTransaction> {
         let inputs = aleo_execution_inputs::<N>(request)?;
+        self.invoke_literals(&request.program, &request.function, &inputs)
+    }
+
+    fn invoke_literals(
+        &self,
+        program: &str,
+        function: &str,
+        inputs: &[String],
+    ) -> Result<SignedTransaction> {
         let nonce = LEO_INVOCATION_NONCE.fetch_add(1, Ordering::Relaxed);
         let directory =
             std::env::temp_dir().join(format!("zgame-aleo-leo-{}-{nonce}", std::process::id()));
         fs::create_dir(&directory).map_err(|error| {
             RuntimeError::LeoCli(format!("create {}: {error}", directory.display()))
         })?;
-        let output_path = directory.join("execute.json");
+        // Leo 4.4.1's `--json-output` contains a command report (including a
+        // preview transaction ID) rather than the signed transaction. `--save`
+        // writes the exact broadcastable execution JSON instead.
+        let output_path = directory.join("transaction.execution.json");
         let mut command = Command::new(&self.leo_bin);
         command
             .arg("execute")
-            .arg(format!("{}::{}", request.program, request.function))
+            .arg(format!("{program}::{function}"))
             .args(inputs)
             .arg("--yes")
             .arg("--network")
@@ -344,8 +370,8 @@ impl<N: Network> LeoCliExecutionSigner<N> {
             .arg("--endpoint")
             .arg(&self.endpoint)
             .arg("--no-local")
-            .arg("--json-output")
-            .arg(&output_path)
+            .arg("--save")
+            .arg(&directory)
             .arg("--priority-fees")
             .arg(self.priority_fee_microcredits.to_string())
             .env("PRIVATE_KEY", self.private_key.trim());
@@ -742,12 +768,24 @@ where
 /// transition.
 pub struct ExplorerAleoRpc<N: Network> {
     broadcaster: ExplorerBroadcaster,
+    /// An optional independently operated node used only when the primary
+    /// Explorer index is behind consensus. Broadcasts always use `broadcaster`.
+    inclusion_observer: Option<ExplorerBroadcaster>,
     minimum_confirmations: u32,
     marker: PhantomData<N>,
 }
 
 impl<N: Network> ExplorerAleoRpc<N> {
     pub fn new(endpoint: &str, network: &str, minimum_confirmations: u32) -> Result<Self> {
+        Self::new_with_inclusion_observer(endpoint, None, network, minimum_confirmations)
+    }
+
+    pub fn new_with_inclusion_observer(
+        endpoint: &str,
+        inclusion_observer_endpoint: Option<&str>,
+        network: &str,
+        minimum_confirmations: u32,
+    ) -> Result<Self> {
         if minimum_confirmations == 0 {
             return Err(RuntimeError::InvalidRequest(
                 "minimum Aleo confirmation depth must be nonzero".into(),
@@ -755,16 +793,23 @@ impl<N: Network> ExplorerAleoRpc<N> {
         }
         Ok(Self {
             broadcaster: ExplorerBroadcaster::new(endpoint, network)?,
+            inclusion_observer: inclusion_observer_endpoint
+                .filter(|value| !value.trim().is_empty())
+                .map(|endpoint| ExplorerBroadcaster::new(endpoint, network))
+                .transpose()?,
             minimum_confirmations,
             marker: PhantomData,
         })
     }
 
-    fn get_text(&self, suffix: &str) -> Result<Option<String>> {
-        let response = self
-            .broadcaster
+    fn get_text_from(
+        &self,
+        broadcaster: &ExplorerBroadcaster,
+        suffix: &str,
+    ) -> Result<Option<String>> {
+        let response = broadcaster
             .client
-            .get(self.broadcaster.url(suffix))
+            .get(broadcaster.url(suffix))
             .send()
             .map_err(|error| RuntimeError::Rpc(error.to_string()))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -782,8 +827,16 @@ impl<N: Network> ExplorerAleoRpc<N> {
         Ok(Some(body))
     }
 
-    fn get_json(&self, suffix: &str) -> Result<Option<serde_json::Value>> {
-        let Some(body) = self.get_text(suffix)? else {
+    fn get_text(&self, suffix: &str) -> Result<Option<String>> {
+        self.get_text_from(&self.broadcaster, suffix)
+    }
+
+    fn get_json_from(
+        &self,
+        broadcaster: &ExplorerBroadcaster,
+        suffix: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let Some(body) = self.get_text_from(broadcaster, suffix)? else {
             return Ok(None);
         };
         serde_json::from_str(&body)
@@ -800,13 +853,30 @@ impl<N: Network> ExplorerAleoRpc<N> {
     ) -> Result<Option<AleoFinalityObservation>> {
         N::TransactionID::from_str(transaction_id)
             .map_err(|_| RuntimeError::InvalidRequest("invalid Aleo transaction ID".into()))?;
-        let Some(block_hash_body) = self.get_text(&format!("find/blockHash/{transaction_id}"))?
-        else {
-            return Ok(None);
+        let primary_block_hash = self
+            .get_text(&format!("find/blockHash/{transaction_id}"))?
+            .map(|body| rpc_optional_string(&body, "block hash"))
+            .transpose()?
+            .flatten();
+        let (observer, using_inclusion_observer, block_hash_text) = match primary_block_hash {
+            Some(value) => (&self.broadcaster, false, value),
+            None => match &self.inclusion_observer {
+                Some(observer) => {
+                    let block_hash = self
+                        .get_text_from(observer, &format!("find/blockHash/{transaction_id}"))?
+                        .map(|body| rpc_optional_string(&body, "block hash"))
+                        .transpose()?
+                        .flatten();
+                    match block_hash {
+                        Some(value) => (observer, true, value),
+                        None => return Ok(None),
+                    }
+                }
+                None => return Ok(None),
+            },
         };
-        let block_hash_text = rpc_string(&block_hash_body, "block hash")?;
         let block = self
-            .get_json(&format!("block/{block_hash_text}"))?
+            .get_json_from(observer, &format!("block/{block_hash_text}"))?
             .ok_or_else(|| RuntimeError::Rpc("transaction block disappeared".into()))?;
         let observed_hash = json_string(&block, &["block_hash"])?;
         if observed_hash != block_hash_text {
@@ -817,22 +887,43 @@ impl<N: Network> ExplorerAleoRpc<N> {
         let height = json_u64_path(&block, &["header", "metadata", "height"])?;
         let block_height = u32::try_from(height)
             .map_err(|_| RuntimeError::Rpc("Aleo block height exceeds u32".into()))?;
-        let latest_height = self
-            .get_text("latest/height")?
-            .ok_or_else(|| RuntimeError::Rpc("latest Aleo height is missing".into()))?
-            .trim()
-            .parse::<u32>()
-            .map_err(|error| RuntimeError::Rpc(format!("invalid latest Aleo height: {error}")))?;
-        let confirmation_depth = latest_height
-            .checked_sub(block_height)
-            .and_then(|distance| distance.checked_add(1))
-            .ok_or_else(|| RuntimeError::Rpc("invalid Aleo confirmation depth".into()))?;
-        if confirmation_depth < self.minimum_confirmations {
-            return Ok(None);
-        }
+        let confirmation_depth = if using_inclusion_observer {
+            // snarkOS nodes do not expose Explorer's `latest/height` route.
+            // A canonical block at H + (depth - 1) proves that the inclusion
+            // block has at least the configured number of descendants.
+            let required_height = block_height
+                .checked_add(self.minimum_confirmations.saturating_sub(1))
+                .ok_or_else(|| {
+                    RuntimeError::Rpc("Aleo confirmation height overflows u32".into())
+                })?;
+            if self
+                .get_json_from(observer, &format!("block/{required_height}"))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            self.minimum_confirmations
+        } else {
+            let latest_height = self
+                .get_text("latest/height")?
+                .ok_or_else(|| RuntimeError::Rpc("latest Aleo height is missing".into()))?
+                .trim()
+                .parse::<u32>()
+                .map_err(|error| {
+                    RuntimeError::Rpc(format!("invalid latest Aleo height: {error}"))
+                })?;
+            let depth = latest_height
+                .checked_sub(block_height)
+                .and_then(|distance| distance.checked_add(1))
+                .ok_or_else(|| RuntimeError::Rpc("invalid Aleo confirmation depth".into()))?;
+            if depth < self.minimum_confirmations {
+                return Ok(None);
+            }
+            depth
+        };
 
         let canonical = self
-            .get_json(&format!("block/{block_height}"))?
+            .get_json_from(observer, &format!("block/{block_height}"))?
             .ok_or_else(|| RuntimeError::Rpc("canonical Aleo block is missing".into()))?;
         if json_string(&canonical, &["block_hash"])? != block_hash_text {
             return Err(RuntimeError::Rpc(
@@ -840,7 +931,7 @@ impl<N: Network> ExplorerAleoRpc<N> {
             ));
         }
         let state_root_body = self
-            .get_text(&format!("stateRoot/{block_height}"))?
+            .get_text_from(observer, &format!("stateRoot/{block_height}"))?
             .ok_or_else(|| RuntimeError::Rpc("Aleo state root is missing".into()))?;
         let state_root_text = rpc_string(&state_root_body, "state root")?;
         let block_hash = N::BlockHash::from_str(&block_hash_text)
@@ -860,7 +951,7 @@ impl<N: Network> ExplorerAleoRpc<N> {
                     validate_execution_target(confirmed, expected_program, expected_function)?;
                     let table_field = field_from_digest::<N>(table_id)?;
                     let mapping = self
-                        .get_text(&format!(
+                        .get_text_from(observer, &format!(
                             "program/{ALEO_STATE_PROGRAM}/mapping/{ALEO_TABLE_HEAD_MAPPING}/{table_field}"
                         ))?
                         .ok_or_else(|| {
@@ -884,9 +975,27 @@ impl<N: Network> ExplorerAleoRpc<N> {
         } else if json_array_contains(&block, "aborted_transaction_ids", transaction_id) {
             (AleoExecutionStatus::Aborted, None)
         } else {
-            return Err(RuntimeError::Rpc(
-                "transaction block has neither a confirmed nor aborted entry".into(),
-            ));
+            // snarkOS indexes a rejected execution under the original
+            // transmission ID, but stores only its fee transaction in the
+            // block. The query by that original ID therefore identifies the
+            // canonical block while no entry has that same transaction ID.
+            // A fee-only receipt at the exact queried ID is the node's
+            // unambiguous rejected-execution representation.
+            let receipt = self
+                .get_json_from(observer, &format!("transaction/{transaction_id}"))?
+                .ok_or_else(|| {
+                    RuntimeError::Rpc(
+                        "transaction block has neither a confirmed nor aborted entry".into(),
+                    )
+                })?;
+            if rejected_execution_receipt(&receipt)? {
+                (AleoExecutionStatus::Rejected, None)
+            } else {
+                return Err(RuntimeError::Rpc(
+                    "transaction lookup does not match a confirmed, aborted, or rejected execution"
+                        .into(),
+                ));
+            }
         };
         let observation = AleoFinalityObservation {
             transaction_id: transaction_id.to_owned(),
@@ -936,13 +1045,17 @@ impl<N: Network> AleoRpc for ExplorerAleoRpc<N> {
 }
 
 fn rpc_string(body: &str, label: &str) -> Result<String> {
+    rpc_optional_string(body, label)?.ok_or_else(|| RuntimeError::Rpc(format!("{label} is null")))
+}
+
+fn rpc_optional_string(body: &str, label: &str) -> Result<Option<String>> {
     match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(serde_json::Value::String(value)) if !value.is_empty() => Ok(value),
-        Ok(serde_json::Value::Null) => Err(RuntimeError::Rpc(format!("{label} is null"))),
+        Ok(serde_json::Value::String(value)) if !value.is_empty() => Ok(Some(value)),
+        Ok(serde_json::Value::Null) => Ok(None),
         Ok(_) => Err(RuntimeError::Rpc(format!(
             "{label} response is not a JSON string"
         ))),
-        Err(_) if !body.trim().is_empty() => Ok(body.trim().to_owned()),
+        Err(_) if !body.trim().is_empty() => Ok(Some(body.trim().to_owned())),
         Err(error) => Err(RuntimeError::Rpc(format!(
             "decode {label} response: {error}"
         ))),
@@ -972,6 +1085,10 @@ fn json_u64_path(value: &serde_json::Value, path: &[&str]) -> Result<u64> {
     current
         .as_u64()
         .ok_or_else(|| RuntimeError::Rpc(format!("JSON {} is not a u64", path.join("."))))
+}
+
+fn rejected_execution_receipt(value: &serde_json::Value) -> Result<bool> {
+    Ok(json_string(value, &["type"])? == "fee")
 }
 
 fn find_confirmed_transaction_json<'a>(
@@ -1554,6 +1671,21 @@ mod tests {
             "aborted_transaction_ids",
             "at1aborted"
         ));
+    }
+
+    #[test]
+    fn snarkos_fee_receipt_represents_a_rejected_execution() {
+        assert!(rejected_execution_receipt(&serde_json::json!({ "type": "fee" })).unwrap());
+        assert!(!rejected_execution_receipt(&serde_json::json!({ "type": "execute" })).unwrap());
+    }
+
+    #[test]
+    fn null_block_hash_is_treated_as_an_unindexed_transaction() {
+        assert_eq!(rpc_optional_string("null", "block hash").unwrap(), None);
+        assert_eq!(
+            rpc_optional_string("\"ab1fixture\"", "block hash").unwrap(),
+            Some("ab1fixture".into())
+        );
     }
 
     #[test]
