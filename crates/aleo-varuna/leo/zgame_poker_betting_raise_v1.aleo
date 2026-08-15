@@ -1,0 +1,68 @@
+// V18 lower-bound-sized verifier for a raise transition.
+import zgame_poker_state_v1.aleo;
+
+program zgame_poker_betting_raise_v1.aleo;
+
+constructor:
+    assert.eq edition 0u16;
+
+mapping initialized:
+    key as u8.public;
+    value as boolean.public;
+mapping raise_continue_vk:
+    key as u8.public;
+    value as [u8; 673u32].public;
+
+function initialize_betting_raise_v1:
+    input r0 as [u8; 673u32].private;
+    async initialize_betting_raise_v1 r0 into r1;
+    output r1 as zgame_poker_betting_raise_v1.aleo/initialize_betting_raise_v1.future;
+
+finalize initialize_betting_raise_v1:
+    input r0 as [u8; 673u32].public;
+    get.or_use initialized[0u8] false into r1;
+    assert.eq r1 false;
+    set true into initialized[0u8];
+    set r0 into raise_continue_vk[0u8];
+
+function apply_raise_continue_v1:
+    input r0 as [field; 24u32].private;
+    input r1 as [u8; 957u32].private;
+    input r2 as signature.private;
+    input r3 as address.private;
+    cast r0[5u32] into r4 as u32;
+    cast r0[6u32] into r5 as u32;
+    cast r0[7u32] into r6 as u32;
+    cast r0[21u32] into r7 as u32;
+    cast r0[2u32] r0[3u32] r0[4u32] r4 r5 r6 r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r0[13u32] r0[15u32] r0[19u32] r0[20u32] r0[22u32] r7 r0[23u32] into r8 as zgame_poker_state_v1.aleo/head_effect_v1;
+    call zgame_poker_state_v1.aleo/commit_head_continue_v1 r8 into r9;
+    async apply_raise_continue_v1 r0 r1 r2 r3 r8 r9 into r10;
+    output r10 as zgame_poker_betting_raise_v1.aleo/apply_raise_continue_v1.future;
+
+finalize apply_raise_continue_v1:
+    input r0 as [field; 24u32].public;
+    input r1 as [u8; 957u32].public;
+    input r2 as signature.public;
+    input r3 as address.public;
+    input r4 as zgame_poker_state_v1.aleo/head_effect_v1.public;
+    input r5 as zgame_poker_state_v1.aleo/commit_head_continue_v1.future;
+    assert.eq r0[0u32] 1field;
+    assert.eq r0[1u32] 1field;
+    assert.eq r0[2u32] 2185583769112311089616017062770486119997526159349639281096823761637440474098field;
+    cast r0[0u32] r0[1u32] r0[2u32] r0[3u32] r0[4u32] r0[5u32] r0[6u32] r0[7u32] r0[8u32] r0[9u32] r0[10u32] r0[11u32] r0[12u32] r0[13u32] r0[14u32] r0[15u32] r0[16u32] r0[17u32] r0[18u32] r0[19u32] r0[20u32] r0[21u32] r0[22u32] r0[23u32] 0field into r6 as [field; 25u32];
+    sign.verify r2 r3 r6 into r7;
+    assert.eq r7 true;
+    cast r3 into r8 as field;
+    assert.eq r8 r0[15u32];
+    assert.eq r0[3u32] r4.manifest_digest;
+    assert.eq r0[4u32] r4.table_id;
+    assert.eq r0[22u32] r4.transition_commitment;
+    assert.eq r0[20u32] r4.post_overlay_root;
+    cast r0[21u32] into r9 as u32;
+    assert.eq r9 r4.timeout_blocks;
+    get initialized[0u8] into r10;
+    assert.eq r10 true;
+    get raise_continue_vk[0u8] into r11;
+    snark.verify r11 24u8 r0 r1 into r12;
+    assert.eq r12 true;
+    await r5;

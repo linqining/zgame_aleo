@@ -5,7 +5,7 @@ use std::{
     process::ExitCode,
 };
 
-use aleo_deployment::{DEPLOYMENT_NETWORK, canonical_program_artifacts};
+use aleo_deployment::{canonical_program_artifacts, DEPLOYMENT_NETWORK};
 
 const LEO_VERSION: &str = "4.4.1";
 const DEPLOY_HELPER_PROGRAM: &str = "zgame_deploy_helper_v1.aleo";
@@ -38,6 +38,7 @@ fn run() -> Result<(), String> {
 
     for program in &programs {
         write_new(&output.join(&program.program_id), program.source.as_bytes())?;
+        write_snarkos_package(&output, program, &programs)?;
     }
 
     let mut manifest = format!(
@@ -47,7 +48,11 @@ fn run() -> Result<(), String> {
         DEPLOY_HELPER_PROGRAM,
     );
     for program in &programs {
-        manifest.push_str(&format!("{}_digest={}\n", program.program_id, hex::encode(program.digest)));
+        manifest.push_str(&format!(
+            "{}_digest={}\n",
+            program.program_id,
+            hex::encode(program.digest)
+        ));
     }
     write_new(&output.join("program-bundle.txt"), manifest.as_bytes())?;
     write_new(
@@ -70,7 +75,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn leo_package_manifest(programs: &[aleo_deployment::CanonicalProgramArtifact; 5]) -> String {
+fn leo_package_manifest(programs: &[aleo_deployment::CanonicalProgramArtifact; 15]) -> String {
     let dependencies = programs
         .iter()
         .map(|program| {
@@ -86,14 +91,71 @@ fn leo_package_manifest(programs: &[aleo_deployment::CanonicalProgramArtifact; 5
     )
 }
 
+fn write_snarkos_package(
+    output: &Path,
+    program: &aleo_deployment::CanonicalProgramArtifact,
+    programs: &[aleo_deployment::CanonicalProgramArtifact; 15],
+) -> Result<(), String> {
+    let package = output.join("snarkos-packages").join(&program.program_id);
+    fs::create_dir_all(package.join("imports")).map_err(|error| {
+        format!(
+            "create snarkos package directory {}: {error}",
+            package.display()
+        )
+    })?;
+    write_new(&package.join("main.aleo"), program.source.as_bytes())?;
+    let state = programs
+        .iter()
+        .find(|candidate| candidate.program_id == "zgame_poker_state_v1.aleo")
+        .ok_or_else(|| "canonical state program is missing".to_string())?;
+    if program.program_id != state.program_id {
+        write_new(
+            &package.join("imports").join(&state.program_id),
+            state.source.as_bytes(),
+        )?;
+    }
+    write_new(
+        &package.join("program.json"),
+        snarkos_package_manifest(program, state).as_bytes(),
+    )
+}
+
+fn snarkos_package_manifest(
+    program: &aleo_deployment::CanonicalProgramArtifact,
+    state: &aleo_deployment::CanonicalProgramArtifact,
+) -> String {
+    let dependencies = if program.program_id == state.program_id {
+        "[]".to_string()
+    } else {
+        format!(
+            "[\n    {{\n      \"name\": \"{}\",\n      \"location\": \"local\",\n      \"path\": \"imports/{}\",\n      \"edition\": null\n    }}\n  ]",
+            state.program_id, state.program_id
+        )
+    };
+    format!(
+        "{{\n  \"program\": \"{}\",\n  \"version\": \"0.1.0\",\n  \"description\": \"Single-program deployment package\",\n  \"license\": \"Apache-2.0\",\n  \"leo\": \"{LEO_VERSION}\",\n  \"dependencies\": {dependencies},\n  \"dev_dependencies\": null\n}}\n",
+        program.program_id
+    )
+}
+
 fn leo_deploy_helper_source() -> String {
     format!(
         concat!(
             "// Deployment-only helper. Always pass `--skip zgame_deploy_helper_v1`.\n",
             "import zgame_poker_betting_core_v1.aleo;\n",
-            "import zgame_poker_betting_amount_v1.aleo;\n",
-            "import zgame_poker_round_v1.aleo;\n",
-            "import zgame_poker_settlement_v1.aleo;\n\n",
+            "import zgame_poker_betting_raise_v1.aleo;\n",
+            "import zgame_poker_betting_bet_v1.aleo;\n",
+            "import zgame_poker_betting_reveal_v1.aleo;\n",
+            "import zgame_poker_round_check_v1.aleo;\n",
+            "import zgame_poker_round_call_v1.aleo;\n",
+            "import zgame_poker_round_fold_v1.aleo;\n",
+            "import zgame_stl_toc_v1.aleo;\n",
+            "import zgame_stl_tot_v1.aleo;\n",
+            "import zgame_stl_nex_v1.aleo;\n",
+            "import zgame_stl_srd_v1.aleo;\n",
+            "import zgame_stl_srr_v1.aleo;\n",
+            "import zgame_stl_std_v1.aleo;\n",
+            "import zgame_stl_str_v1.aleo;\n\n",
             "program {} {{\n",
             "    @noupgrade\n",
             "    constructor() {{}}\n\n",

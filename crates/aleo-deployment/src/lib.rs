@@ -20,20 +20,21 @@ use aleo_coordinator::{
 };
 use aleo_finality::Digest;
 use aleo_varuna::{
-    BET_CONTINUE_PUBLIC_INPUT_COUNT, BETTING_TIMEOUT_CONTINUE_PUBLIC_INPUT_COUNT,
-    BETTING_TIMEOUT_TERMINAL_PUBLIC_INPUT_COUNT, CALL_CONTINUE_PUBLIC_INPUT_COUNT,
+    bet_continue_circuit_id, betting_timeout_continue_circuit_id,
+    betting_timeout_terminal_circuit_id, call_continue_circuit_id, call_round_advance_circuit_id,
+    call_round_advance_overlay_circuit_id, check_continue_circuit_id,
+    check_round_advance_circuit_id, fold_continue_circuit_id, fold_uncontested_terminal_circuit_id,
+    next_hand_circuit_id, raise_continue_circuit_id, reveal_complete_circuit_id,
+    round_advance_overlay_circuit_id, showdown_ready_circuit_id, showdown_ready_rit_circuit_id,
+    showdown_terminal_circuit_id, showdown_terminal_rit_circuit_id, NativeField,
+    BETTING_TIMEOUT_CONTINUE_PUBLIC_INPUT_COUNT, BETTING_TIMEOUT_TERMINAL_PUBLIC_INPUT_COUNT,
+    BET_CONTINUE_PUBLIC_INPUT_COUNT, CALL_CONTINUE_PUBLIC_INPUT_COUNT,
     CALL_ROUND_ADVANCE_PUBLIC_INPUT_COUNT, CHECK_CONTINUE_PUBLIC_INPUT_COUNT,
     CHECK_ROUND_ADVANCE_PUBLIC_INPUT_COUNT, FOLD_CONTINUE_PUBLIC_INPUT_COUNT,
-    FOLD_UNCONTESTED_TERMINAL_PUBLIC_INPUT_COUNT, NEXT_HAND_PUBLIC_INPUT_COUNT, NativeField,
+    FOLD_UNCONTESTED_TERMINAL_PUBLIC_INPUT_COUNT, NEXT_HAND_PUBLIC_INPUT_COUNT,
     RAISE_CONTINUE_PUBLIC_INPUT_COUNT, REVEAL_COMPLETE_PUBLIC_INPUT_COUNT,
     ROUND_ADVANCE_OVERLAY_PUBLIC_INPUT_COUNT, SHOWDOWN_READY_PUBLIC_INPUT_COUNT,
-    SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT, bet_continue_circuit_id,
-    betting_timeout_continue_circuit_id, betting_timeout_terminal_circuit_id,
-    call_continue_circuit_id, call_round_advance_circuit_id, call_round_advance_overlay_circuit_id,
-    check_continue_circuit_id, check_round_advance_circuit_id, fold_continue_circuit_id,
-    fold_uncontested_terminal_circuit_id, next_hand_circuit_id, raise_continue_circuit_id,
-    reveal_complete_circuit_id, round_advance_overlay_circuit_id, showdown_ready_circuit_id,
-    showdown_ready_rit_circuit_id, showdown_terminal_circuit_id, showdown_terminal_rit_circuit_id,
+    SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT,
 };
 use blake2::{Blake2b512, Digest as BlakeDigest};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -45,23 +46,53 @@ use snarkvm_console::{
 use snarkvm_synthesizer_program::Program;
 use thiserror::Error;
 
-pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u16 = 7;
+pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u16 = 10;
 pub const DEPLOYMENT_NETWORK: &str = "mainnet-v0";
 pub const BETTING_PROGRAM: &str = "zgame_poker_betting_core_v1.aleo";
-pub const BETTING_AMOUNT_PROGRAM: &str = "zgame_poker_betting_amount_v1.aleo";
+pub const BETTING_RAISE_PROGRAM: &str = "zgame_poker_betting_raise_v1.aleo";
+pub const BETTING_BET_PROGRAM: &str = "zgame_poker_betting_bet_v1.aleo";
+pub const BETTING_REVEAL_PROGRAM: &str = "zgame_poker_betting_reveal_v1.aleo";
 pub const STATE_PROGRAM: &str = "zgame_poker_state_v1.aleo";
-pub const ROUND_PROGRAM: &str = "zgame_poker_round_v1.aleo";
-pub const SETTLEMENT_PROGRAM: &str = "zgame_poker_settlement_v1.aleo";
+pub const ROUND_CHECK_PROGRAM: &str = "zgame_poker_round_check_v1.aleo";
+pub const ROUND_CALL_PROGRAM: &str = "zgame_poker_round_call_v1.aleo";
+pub const ROUND_FOLD_PROGRAM: &str = "zgame_poker_round_fold_v1.aleo";
+pub const SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM: &str = "zgame_stl_toc_v1.aleo";
+pub const SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM: &str = "zgame_stl_tot_v1.aleo";
+pub const SETTLEMENT_NEXT_HAND_PROGRAM: &str = "zgame_stl_nex_v1.aleo";
+pub const SETTLEMENT_SHOWDOWN_READY_PROGRAM: &str = "zgame_stl_srd_v1.aleo";
+pub const SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM: &str = "zgame_stl_srr_v1.aleo";
+pub const SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM: &str = "zgame_stl_std_v1.aleo";
+pub const SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM: &str = "zgame_stl_str_v1.aleo";
 pub const STATE_PROGRAM_SOURCE: &str =
     include_str!("../../aleo-varuna/leo/zgame_poker_state_v1.aleo");
 pub const BETTING_PROGRAM_SOURCE: &str =
     include_str!("../../aleo-varuna/leo/zgame_poker_betting_core_v1.aleo");
-pub const BETTING_AMOUNT_PROGRAM_SOURCE: &str =
-    include_str!("../../aleo-varuna/leo/zgame_poker_betting_amount_v1.aleo");
-pub const ROUND_PROGRAM_SOURCE: &str =
-    include_str!("../../aleo-varuna/leo/zgame_poker_round_v1.aleo");
-pub const SETTLEMENT_PROGRAM_SOURCE: &str =
-    include_str!("../../aleo-varuna/leo/zgame_poker_settlement_v1.aleo");
+pub const BETTING_RAISE_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_betting_raise_v1.aleo");
+pub const BETTING_BET_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_betting_bet_v1.aleo");
+pub const BETTING_REVEAL_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_betting_reveal_v1.aleo");
+pub const ROUND_CHECK_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_round_check_v1.aleo");
+pub const ROUND_CALL_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_round_call_v1.aleo");
+pub const ROUND_FOLD_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_round_fold_v1.aleo");
+pub const SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_stl_toc_v1.aleo");
+pub const SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_stl_tot_v1.aleo");
+pub const SETTLEMENT_NEXT_HAND_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_stl_nex_v1.aleo");
+pub const SETTLEMENT_SHOWDOWN_READY_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_stl_srd_v1.aleo");
+pub const SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_stl_srr_v1.aleo");
+pub const SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_stl_std_v1.aleo");
+pub const SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_stl_str_v1.aleo");
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 // The fixed ShowdownTerminal proving keys are currently about 0.86-0.97 GB.
 // Keep a hard allocation bound while allowing every canonical production
@@ -117,30 +148,91 @@ pub struct CanonicalProgramArtifact {
 }
 
 static CANONICAL_PROGRAM_ARTIFACTS: OnceLock<
-    std::result::Result<[CanonicalProgramArtifact; 5], String>,
+    std::result::Result<[CanonicalProgramArtifact; 15], String>,
 > = OnceLock::new();
 
-/// Parses and canonicalizes the five AVM programs that define the product
+/// Parses and canonicalizes the seven AVM programs that define the product
 /// deployment. Each verifier program must import exactly the state kernel
 /// owned by this repository.
-pub fn canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 5]> {
+pub fn canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 15]> {
     CANONICAL_PROGRAM_ARTIFACTS
         .get_or_init(|| build_canonical_program_artifacts().map_err(|error| error.to_string()))
         .clone()
         .map_err(DeploymentError::Invalid)
 }
 
-fn build_canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 5]> {
+fn build_canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 15]> {
     let state = canonical_program_artifact(STATE_PROGRAM, STATE_PROGRAM_SOURCE)?;
     let betting = canonical_program_artifact(BETTING_PROGRAM, BETTING_PROGRAM_SOURCE)?;
-    let betting_amount = canonical_program_artifact(BETTING_AMOUNT_PROGRAM, BETTING_AMOUNT_PROGRAM_SOURCE)?;
-    let round = canonical_program_artifact(ROUND_PROGRAM, ROUND_PROGRAM_SOURCE)?;
-    let settlement = canonical_program_artifact(SETTLEMENT_PROGRAM, SETTLEMENT_PROGRAM_SOURCE)?;
+    let betting_raise =
+        canonical_program_artifact(BETTING_RAISE_PROGRAM, BETTING_RAISE_PROGRAM_SOURCE)?;
+    let betting_bet = canonical_program_artifact(BETTING_BET_PROGRAM, BETTING_BET_PROGRAM_SOURCE)?;
+    let betting_reveal =
+        canonical_program_artifact(BETTING_REVEAL_PROGRAM, BETTING_REVEAL_PROGRAM_SOURCE)?;
+    let round_check = canonical_program_artifact(ROUND_CHECK_PROGRAM, ROUND_CHECK_PROGRAM_SOURCE)?;
+    let round_call = canonical_program_artifact(ROUND_CALL_PROGRAM, ROUND_CALL_PROGRAM_SOURCE)?;
+    let round_fold = canonical_program_artifact(ROUND_FOLD_PROGRAM, ROUND_FOLD_PROGRAM_SOURCE)?;
+    let settlement_timeout_continue = canonical_program_artifact(
+        SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM,
+        SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM_SOURCE,
+    )?;
+    let settlement_timeout_terminal = canonical_program_artifact(
+        SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM,
+        SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM_SOURCE,
+    )?;
+    let settlement_next_hand = canonical_program_artifact(
+        SETTLEMENT_NEXT_HAND_PROGRAM,
+        SETTLEMENT_NEXT_HAND_PROGRAM_SOURCE,
+    )?;
+    let settlement_showdown_ready = canonical_program_artifact(
+        SETTLEMENT_SHOWDOWN_READY_PROGRAM,
+        SETTLEMENT_SHOWDOWN_READY_PROGRAM_SOURCE,
+    )?;
+    let settlement_showdown_ready_rit = canonical_program_artifact(
+        SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM,
+        SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM_SOURCE,
+    )?;
+    let settlement_showdown_terminal = canonical_program_artifact(
+        SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM,
+        SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM_SOURCE,
+    )?;
+    let settlement_showdown_terminal_rit = canonical_program_artifact(
+        SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM,
+        SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM_SOURCE,
+    )?;
     for (name, source) in [
         (BETTING_PROGRAM, &betting.source),
-        (BETTING_AMOUNT_PROGRAM, &betting_amount.source),
-        (ROUND_PROGRAM, &round.source),
-        (SETTLEMENT_PROGRAM, &settlement.source),
+        (BETTING_RAISE_PROGRAM, &betting_raise.source),
+        (BETTING_BET_PROGRAM, &betting_bet.source),
+        (BETTING_REVEAL_PROGRAM, &betting_reveal.source),
+        (ROUND_CHECK_PROGRAM, &round_check.source),
+        (ROUND_CALL_PROGRAM, &round_call.source),
+        (ROUND_FOLD_PROGRAM, &round_fold.source),
+        (
+            SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM,
+            &settlement_timeout_continue.source,
+        ),
+        (
+            SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM,
+            &settlement_timeout_terminal.source,
+        ),
+        (SETTLEMENT_NEXT_HAND_PROGRAM, &settlement_next_hand.source),
+        (
+            SETTLEMENT_SHOWDOWN_READY_PROGRAM,
+            &settlement_showdown_ready.source,
+        ),
+        (
+            SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM,
+            &settlement_showdown_ready_rit.source,
+        ),
+        (
+            SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM,
+            &settlement_showdown_terminal.source,
+        ),
+        (
+            SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM,
+            &settlement_showdown_terminal_rit.source,
+        ),
     ] {
         let program = Program::<MainnetV0>::from_str(source)
             .map_err(|error| DeploymentError::Invalid(error.to_string()))?;
@@ -155,7 +247,23 @@ fn build_canonical_program_artifacts() -> Result<[CanonicalProgramArtifact; 5]> 
             )));
         }
     }
-    Ok([state, betting, betting_amount, round, settlement])
+    Ok([
+        state,
+        betting,
+        betting_raise,
+        betting_bet,
+        betting_reveal,
+        round_check,
+        round_call,
+        round_fold,
+        settlement_timeout_continue,
+        settlement_timeout_terminal,
+        settlement_next_hand,
+        settlement_showdown_ready,
+        settlement_showdown_ready_rit,
+        settlement_showdown_terminal,
+        settlement_showdown_terminal_rit,
+    ])
 }
 
 fn canonical_program_artifact(
@@ -257,7 +365,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: raise_continue_circuit_id,
             public_input_count: RAISE_CONTINUE_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: BETTING_AMOUNT_PROGRAM,
+            leo_program: BETTING_RAISE_PROGRAM,
             leo_function: "apply_raise_continue_v1",
             vk_mapping: "raise_continue_vk",
             effect_kind: EffectKind::Continue,
@@ -272,7 +380,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: bet_continue_circuit_id,
             public_input_count: BET_CONTINUE_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: BETTING_AMOUNT_PROGRAM,
+            leo_program: BETTING_BET_PROGRAM,
             leo_function: "apply_bet_continue_v1",
             vk_mapping: "bet_continue_vk",
             effect_kind: EffectKind::Continue,
@@ -307,7 +415,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
                 vk_mapping: "round_advance_overlay_vk",
                 artifact_stem: "round_advance_overlay_v2",
             }),
-            leo_program: ROUND_PROGRAM,
+            leo_program: ROUND_CHECK_PROGRAM,
             leo_function: "apply_check_round_advance_v1",
             vk_mapping: "check_round_advance_vk",
             effect_kind: EffectKind::RoundAdvance,
@@ -327,7 +435,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
                 vk_mapping: "call_round_advance_overlay_vk",
                 artifact_stem: "call_round_advance_overlay_v2",
             }),
-            leo_program: ROUND_PROGRAM,
+            leo_program: ROUND_CALL_PROGRAM,
             leo_function: "apply_call_round_advance_v1",
             vk_mapping: "call_round_advance_vk",
             effect_kind: EffectKind::RoundAdvance,
@@ -342,7 +450,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: reveal_complete_circuit_id,
             public_input_count: REVEAL_COMPLETE_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: BETTING_AMOUNT_PROGRAM,
+            leo_program: BETTING_REVEAL_PROGRAM,
             leo_function: "apply_reveal_complete_v1",
             vk_mapping: "reveal_complete_vk",
             effect_kind: EffectKind::Continue,
@@ -357,7 +465,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: fold_uncontested_terminal_circuit_id,
             public_input_count: FOLD_UNCONTESTED_TERMINAL_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: ROUND_PROGRAM,
+            leo_program: ROUND_FOLD_PROGRAM,
             leo_function: "apply_fold_terminal_v1",
             vk_mapping: "fold_uncontested_terminal_vk",
             effect_kind: EffectKind::Terminal,
@@ -374,9 +482,9 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: betting_timeout_continue_circuit_id,
             public_input_count: BETTING_TIMEOUT_CONTINUE_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: SETTLEMENT_PROGRAM,
+            leo_program: SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM,
             leo_function: "apply_timeout_continue_v1",
-            vk_mapping: "betting_timeout_continue_vk",
+            vk_mapping: "timeout_continue_vk",
             effect_kind: EffectKind::Continue,
             authority_policy: AuthorityPolicy::Permissionless,
             finality_policy: FinalityPolicy::ConfirmedOnly(
@@ -391,9 +499,9 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: betting_timeout_terminal_circuit_id,
             public_input_count: BETTING_TIMEOUT_TERMINAL_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: SETTLEMENT_PROGRAM,
+            leo_program: SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM,
             leo_function: "apply_timeout_terminal_v1",
-            vk_mapping: "betting_timeout_terminal_vk",
+            vk_mapping: "timeout_terminal_vk",
             effect_kind: EffectKind::Terminal,
             authority_policy: AuthorityPolicy::Permissionless,
             finality_policy: FinalityPolicy::ConfirmedOnly(
@@ -408,7 +516,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: next_hand_circuit_id,
             public_input_count: NEXT_HAND_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: SETTLEMENT_PROGRAM,
+            leo_program: SETTLEMENT_NEXT_HAND_PROGRAM,
             leo_function: "apply_next_hand_v1",
             vk_mapping: "next_hand_vk",
             effect_kind: EffectKind::NextHand,
@@ -425,7 +533,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: showdown_terminal_circuit_id,
             public_input_count: SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: SETTLEMENT_PROGRAM,
+            leo_program: SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM,
             leo_function: "apply_showdown_terminal_v1",
             vk_mapping: "showdown_terminal_vk",
             effect_kind: EffectKind::Terminal,
@@ -442,7 +550,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: showdown_ready_circuit_id,
             public_input_count: SHOWDOWN_READY_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: SETTLEMENT_PROGRAM,
+            leo_program: SETTLEMENT_SHOWDOWN_READY_PROGRAM,
             leo_function: "apply_showdown_ready_v1",
             vk_mapping: "showdown_ready_vk",
             effect_kind: EffectKind::ShowdownReady,
@@ -457,7 +565,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: showdown_ready_rit_circuit_id,
             public_input_count: SHOWDOWN_READY_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: SETTLEMENT_PROGRAM,
+            leo_program: SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM,
             leo_function: "apply_showdown_ready_rit_v1",
             vk_mapping: "showdown_ready_rit_vk",
             effect_kind: EffectKind::ShowdownReady,
@@ -472,7 +580,7 @@ pub fn relation_specs() -> &'static [RelationSpec] {
             circuit_id: showdown_terminal_rit_circuit_id,
             public_input_count: SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT as u16,
             overlay: None,
-            leo_program: SETTLEMENT_PROGRAM,
+            leo_program: SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM,
             leo_function: "apply_showdown_terminal_rit_v1",
             vk_mapping: "showdown_terminal_rit_vk",
             effect_kind: EffectKind::Terminal,
@@ -540,12 +648,32 @@ pub struct AleoDeploymentManifest {
     pub state_program_digest: Digest,
     pub betting_program: String,
     pub betting_program_digest: Digest,
-    pub betting_amount_program: String,
-    pub betting_amount_program_digest: Digest,
-    pub round_program: String,
-    pub round_program_digest: Digest,
-    pub settlement_program: String,
-    pub settlement_program_digest: Digest,
+    pub betting_raise_program: String,
+    pub betting_raise_program_digest: Digest,
+    pub betting_bet_program: String,
+    pub betting_bet_program_digest: Digest,
+    pub betting_reveal_program: String,
+    pub betting_reveal_program_digest: Digest,
+    pub round_check_program: String,
+    pub round_check_program_digest: Digest,
+    pub round_call_program: String,
+    pub round_call_program_digest: Digest,
+    pub round_fold_program: String,
+    pub round_fold_program_digest: Digest,
+    pub settlement_timeout_continue_program: String,
+    pub settlement_timeout_continue_program_digest: Digest,
+    pub settlement_timeout_terminal_program: String,
+    pub settlement_timeout_terminal_program_digest: Digest,
+    pub settlement_next_hand_program: String,
+    pub settlement_next_hand_program_digest: Digest,
+    pub settlement_showdown_ready_program: String,
+    pub settlement_showdown_ready_program_digest: Digest,
+    pub settlement_showdown_ready_rit_program: String,
+    pub settlement_showdown_ready_rit_program_digest: Digest,
+    pub settlement_showdown_terminal_program: String,
+    pub settlement_showdown_terminal_program_digest: Digest,
+    pub settlement_showdown_terminal_rit_program: String,
+    pub settlement_showdown_terminal_rit_program_digest: Digest,
     pub relations: Vec<ManifestRelation>,
 }
 
@@ -564,7 +692,103 @@ pub struct AuthenticatedKeyArtifact {
     pub bytes: Vec<u8>,
 }
 
+/// The small, authenticated subset of a relation's key material needed to
+/// initialize Leo verifier mappings. This deliberately excludes proving keys:
+/// bootstrap never proves and must not read multi-gigabyte PK files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapVerifyingKeys {
+    pub verifying_key: AuthenticatedKeyArtifact,
+    pub overlay_verifying_key: Option<AuthenticatedKeyArtifact>,
+}
+
+/// Loads and authenticates only the verifying keys referenced by a manifest.
+/// Full backend startup must use [`AuthenticatedDeploymentRegistry::load`],
+/// which additionally authenticates every proving key.
+pub fn load_bootstrap_verifying_keys(
+    manifest: &AleoDeploymentManifest,
+    keys_root: impl AsRef<Path>,
+) -> Result<BTreeMap<RelationKind, BootstrapVerifyingKeys>> {
+    manifest.validate_shape()?;
+    let keys_root = keys_root.as_ref().canonicalize()?;
+    let mut keys = BTreeMap::new();
+    for relation in &manifest.relations {
+        let verifying_key =
+            load_key_ref(&keys_root, &relation.verifying_key, MAX_VERIFYING_KEY_BYTES)?;
+        let overlay_verifying_key = relation
+            .overlay_verifying_key
+            .as_ref()
+            .map(|key| load_key_ref(&keys_root, key, MAX_VERIFYING_KEY_BYTES))
+            .transpose()?;
+        keys.insert(
+            relation.relation,
+            BootstrapVerifyingKeys {
+                verifying_key,
+                overlay_verifying_key,
+            },
+        );
+    }
+    Ok(keys)
+}
+
 impl AleoDeploymentManifest {
+    /// Rebinds already-authenticated key references to the current canonical
+    /// program split. This avoids rereading multi-gigabyte proving keys when
+    /// only the verifier-program layout changes.
+    pub fn rebind_authenticated_relations(mut relations: Vec<ManifestRelation>) -> Result<Self> {
+        for relation in &mut relations {
+            let spec = relation_specs()
+                .iter()
+                .find(|spec| spec.relation == relation.relation)
+                .ok_or(DeploymentError::UnknownRelation(relation.relation))?;
+            relation.leo_program = spec.leo_program.into();
+            relation.leo_function = spec.leo_function.into();
+            relation.vk_mapping = spec.vk_mapping.into();
+            relation.overlay_vk_mapping = spec.overlay.map(|overlay| overlay.vk_mapping.into());
+            relation.manifest_digest = relation_manifest_digest(relation)?;
+        }
+        let [state, betting, betting_raise, betting_bet, betting_reveal, round_check, round_call, round_fold, settlement_timeout_continue, settlement_timeout_terminal, settlement_next_hand, settlement_showdown_ready, settlement_showdown_ready_rit, settlement_showdown_terminal, settlement_showdown_terminal_rit] =
+            canonical_program_artifacts()?;
+        let manifest = Self {
+            schema_version: DEPLOYMENT_MANIFEST_SCHEMA_VERSION,
+            network: DEPLOYMENT_NETWORK.into(),
+            state_program: STATE_PROGRAM.into(),
+            state_program_digest: state.digest,
+            betting_program: BETTING_PROGRAM.into(),
+            betting_program_digest: betting.digest,
+            betting_raise_program: BETTING_RAISE_PROGRAM.into(),
+            betting_raise_program_digest: betting_raise.digest,
+            betting_bet_program: BETTING_BET_PROGRAM.into(),
+            betting_bet_program_digest: betting_bet.digest,
+            betting_reveal_program: BETTING_REVEAL_PROGRAM.into(),
+            betting_reveal_program_digest: betting_reveal.digest,
+            round_check_program: ROUND_CHECK_PROGRAM.into(),
+            round_check_program_digest: round_check.digest,
+            round_call_program: ROUND_CALL_PROGRAM.into(),
+            round_call_program_digest: round_call.digest,
+            round_fold_program: ROUND_FOLD_PROGRAM.into(),
+            round_fold_program_digest: round_fold.digest,
+            settlement_timeout_continue_program: SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM.into(),
+            settlement_timeout_continue_program_digest: settlement_timeout_continue.digest,
+            settlement_timeout_terminal_program: SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM.into(),
+            settlement_timeout_terminal_program_digest: settlement_timeout_terminal.digest,
+            settlement_next_hand_program: SETTLEMENT_NEXT_HAND_PROGRAM.into(),
+            settlement_next_hand_program_digest: settlement_next_hand.digest,
+            settlement_showdown_ready_program: SETTLEMENT_SHOWDOWN_READY_PROGRAM.into(),
+            settlement_showdown_ready_program_digest: settlement_showdown_ready.digest,
+            settlement_showdown_ready_rit_program: SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM.into(),
+            settlement_showdown_ready_rit_program_digest: settlement_showdown_ready_rit.digest,
+            settlement_showdown_terminal_program: SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM.into(),
+            settlement_showdown_terminal_program_digest: settlement_showdown_terminal.digest,
+            settlement_showdown_terminal_rit_program: SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM
+                .into(),
+            settlement_showdown_terminal_rit_program_digest: settlement_showdown_terminal_rit
+                .digest,
+            relations,
+        };
+        manifest.validate_shape()?;
+        Ok(manifest)
+    }
+
     pub fn from_key_directory(keys_root: impl AsRef<Path>) -> Result<Self> {
         Self::from_key_directory_for_relations(
             keys_root,
@@ -589,13 +813,8 @@ impl AleoDeploymentManifest {
                 "deployment must contain at least one relation".into(),
             ));
         }
-        let [
-            state_program,
-            betting_program,
-            betting_amount_program,
-            round_program,
-            settlement_program,
-        ] = canonical_program_artifacts()?;
+        let [state_program, betting_program, betting_raise_program, betting_bet_program, betting_reveal_program, round_check_program, round_call_program, round_fold_program, settlement_timeout_continue_program, settlement_timeout_terminal_program, settlement_next_hand_program, settlement_showdown_ready_program, settlement_showdown_ready_rit_program, settlement_showdown_terminal_program, settlement_showdown_terminal_rit_program] =
+            canonical_program_artifacts()?;
         let mut relations = Vec::with_capacity(selected.len());
         for relation in selected {
             let spec = relation_specs()
@@ -611,12 +830,36 @@ impl AleoDeploymentManifest {
             state_program_digest: state_program.digest,
             betting_program: BETTING_PROGRAM.into(),
             betting_program_digest: betting_program.digest,
-            betting_amount_program: BETTING_AMOUNT_PROGRAM.into(),
-            betting_amount_program_digest: betting_amount_program.digest,
-            round_program: ROUND_PROGRAM.into(),
-            round_program_digest: round_program.digest,
-            settlement_program: SETTLEMENT_PROGRAM.into(),
-            settlement_program_digest: settlement_program.digest,
+            betting_raise_program: BETTING_RAISE_PROGRAM.into(),
+            betting_raise_program_digest: betting_raise_program.digest,
+            betting_bet_program: BETTING_BET_PROGRAM.into(),
+            betting_bet_program_digest: betting_bet_program.digest,
+            betting_reveal_program: BETTING_REVEAL_PROGRAM.into(),
+            betting_reveal_program_digest: betting_reveal_program.digest,
+            round_check_program: ROUND_CHECK_PROGRAM.into(),
+            round_check_program_digest: round_check_program.digest,
+            round_call_program: ROUND_CALL_PROGRAM.into(),
+            round_call_program_digest: round_call_program.digest,
+            round_fold_program: ROUND_FOLD_PROGRAM.into(),
+            round_fold_program_digest: round_fold_program.digest,
+            settlement_timeout_continue_program: SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM.into(),
+            settlement_timeout_continue_program_digest: settlement_timeout_continue_program.digest,
+            settlement_timeout_terminal_program: SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM.into(),
+            settlement_timeout_terminal_program_digest: settlement_timeout_terminal_program.digest,
+            settlement_next_hand_program: SETTLEMENT_NEXT_HAND_PROGRAM.into(),
+            settlement_next_hand_program_digest: settlement_next_hand_program.digest,
+            settlement_showdown_ready_program: SETTLEMENT_SHOWDOWN_READY_PROGRAM.into(),
+            settlement_showdown_ready_program_digest: settlement_showdown_ready_program.digest,
+            settlement_showdown_ready_rit_program: SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM.into(),
+            settlement_showdown_ready_rit_program_digest: settlement_showdown_ready_rit_program
+                .digest,
+            settlement_showdown_terminal_program: SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM.into(),
+            settlement_showdown_terminal_program_digest: settlement_showdown_terminal_program
+                .digest,
+            settlement_showdown_terminal_rit_program: SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM
+                .into(),
+            settlement_showdown_terminal_rit_program_digest:
+                settlement_showdown_terminal_rit_program.digest,
             relations,
         };
         manifest.validate_shape()?;
@@ -652,25 +895,47 @@ impl AleoDeploymentManifest {
     }
 
     fn validate_shape(&self) -> Result<()> {
-        let [
-            state_program,
-            betting_program,
-            betting_amount_program,
-            round_program,
-            settlement_program,
-        ] = canonical_program_artifacts()?;
+        let [state_program, betting_program, betting_raise_program, betting_bet_program, betting_reveal_program, round_check_program, round_call_program, round_fold_program, settlement_timeout_continue_program, settlement_timeout_terminal_program, settlement_next_hand_program, settlement_showdown_ready_program, settlement_showdown_ready_rit_program, settlement_showdown_terminal_program, settlement_showdown_terminal_rit_program] =
+            canonical_program_artifacts()?;
         if self.schema_version != DEPLOYMENT_MANIFEST_SCHEMA_VERSION
             || self.network != DEPLOYMENT_NETWORK
             || self.state_program != STATE_PROGRAM
             || self.state_program_digest != state_program.digest
             || self.betting_program != BETTING_PROGRAM
             || self.betting_program_digest != betting_program.digest
-            || self.betting_amount_program != BETTING_AMOUNT_PROGRAM
-            || self.betting_amount_program_digest != betting_amount_program.digest
-            || self.round_program != ROUND_PROGRAM
-            || self.round_program_digest != round_program.digest
-            || self.settlement_program != SETTLEMENT_PROGRAM
-            || self.settlement_program_digest != settlement_program.digest
+            || self.betting_raise_program != BETTING_RAISE_PROGRAM
+            || self.betting_raise_program_digest != betting_raise_program.digest
+            || self.betting_bet_program != BETTING_BET_PROGRAM
+            || self.betting_bet_program_digest != betting_bet_program.digest
+            || self.betting_reveal_program != BETTING_REVEAL_PROGRAM
+            || self.betting_reveal_program_digest != betting_reveal_program.digest
+            || self.round_check_program != ROUND_CHECK_PROGRAM
+            || self.round_check_program_digest != round_check_program.digest
+            || self.round_call_program != ROUND_CALL_PROGRAM
+            || self.round_call_program_digest != round_call_program.digest
+            || self.round_fold_program != ROUND_FOLD_PROGRAM
+            || self.round_fold_program_digest != round_fold_program.digest
+            || self.settlement_timeout_continue_program != SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM
+            || self.settlement_timeout_continue_program_digest
+                != settlement_timeout_continue_program.digest
+            || self.settlement_timeout_terminal_program != SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM
+            || self.settlement_timeout_terminal_program_digest
+                != settlement_timeout_terminal_program.digest
+            || self.settlement_next_hand_program != SETTLEMENT_NEXT_HAND_PROGRAM
+            || self.settlement_next_hand_program_digest != settlement_next_hand_program.digest
+            || self.settlement_showdown_ready_program != SETTLEMENT_SHOWDOWN_READY_PROGRAM
+            || self.settlement_showdown_ready_program_digest
+                != settlement_showdown_ready_program.digest
+            || self.settlement_showdown_ready_rit_program != SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM
+            || self.settlement_showdown_ready_rit_program_digest
+                != settlement_showdown_ready_rit_program.digest
+            || self.settlement_showdown_terminal_program != SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM
+            || self.settlement_showdown_terminal_program_digest
+                != settlement_showdown_terminal_program.digest
+            || self.settlement_showdown_terminal_rit_program
+                != SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM
+            || self.settlement_showdown_terminal_rit_program_digest
+                != settlement_showdown_terminal_rit_program.digest
             || self.relations.is_empty()
             || self.relations.len() > relation_specs().len()
         {
@@ -957,13 +1222,8 @@ fn validate_relation_metadata(relation: &ManifestRelation) -> Result<()> {
 }
 
 fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
-    let [
-        state_program,
-        betting_program,
-        betting_amount_program,
-        round_program,
-        settlement_program,
-    ] = canonical_program_artifacts()?;
+    let [state_program, betting_program, betting_raise_program, betting_bet_program, betting_reveal_program, round_check_program, round_call_program, round_fold_program, settlement_timeout_continue_program, settlement_timeout_terminal_program, settlement_next_hand_program, settlement_showdown_ready_program, settlement_showdown_ready_rit_program, settlement_showdown_terminal_program, settlement_showdown_terminal_rit_program] =
+        canonical_program_artifacts()?;
     let mut fields = vec![
         ConsoleField::<MainnetV0>::new_domain_separator(MANIFEST_DIGEST_DOMAIN),
         NativeField::from_u16(DEPLOYMENT_MANIFEST_SCHEMA_VERSION),
@@ -1007,9 +1267,22 @@ fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
     ];
     append_digest_fields(&mut fields, &state_program.digest);
     append_digest_fields(&mut fields, &betting_program.digest);
-    append_digest_fields(&mut fields, &betting_amount_program.digest);
-    append_digest_fields(&mut fields, &round_program.digest);
-    append_digest_fields(&mut fields, &settlement_program.digest);
+    append_digest_fields(&mut fields, &betting_raise_program.digest);
+    append_digest_fields(&mut fields, &betting_bet_program.digest);
+    append_digest_fields(&mut fields, &betting_reveal_program.digest);
+    append_digest_fields(&mut fields, &round_check_program.digest);
+    append_digest_fields(&mut fields, &round_call_program.digest);
+    append_digest_fields(&mut fields, &round_fold_program.digest);
+    append_digest_fields(&mut fields, &settlement_timeout_continue_program.digest);
+    append_digest_fields(&mut fields, &settlement_timeout_terminal_program.digest);
+    append_digest_fields(&mut fields, &settlement_next_hand_program.digest);
+    append_digest_fields(&mut fields, &settlement_showdown_ready_program.digest);
+    append_digest_fields(&mut fields, &settlement_showdown_ready_rit_program.digest);
+    append_digest_fields(&mut fields, &settlement_showdown_terminal_program.digest);
+    append_digest_fields(
+        &mut fields,
+        &settlement_showdown_terminal_rit_program.digest,
+    );
     fields.extend(
         relation
             .leo_argument_kinds
@@ -1232,84 +1505,102 @@ mod tests {
 
     #[test]
     fn canonical_program_bundle_is_parseable_ordered_and_digest_bound() {
-        let [state, betting, betting_amount, round, settlement] = canonical_program_artifacts().unwrap();
-        assert_eq!(state.program_id, STATE_PROGRAM);
-        assert_eq!(betting.program_id, BETTING_PROGRAM);
-        assert_ne!(state.digest, [0; 32]);
-        assert_ne!(betting.digest, [0; 32]);
-        assert_eq!(betting_amount.program_id, BETTING_AMOUNT_PROGRAM);
-        assert_ne!(betting_amount.digest, [0; 32]);
-        assert_ne!(state.digest, betting.digest);
-        assert_eq!(round.program_id, ROUND_PROGRAM);
-        assert_eq!(settlement.program_id, SETTLEMENT_PROGRAM);
-
-        let state_program = Program::<MainnetV0>::from_str(&state.source).unwrap();
-        let betting_program = Program::<MainnetV0>::from_str(&betting.source).unwrap();
-        let betting_amount_program = Program::<MainnetV0>::from_str(&betting_amount.source).unwrap();
-        let round_program = Program::<MainnetV0>::from_str(&round.source).unwrap();
-        let settlement_program = Program::<MainnetV0>::from_str(&settlement.source).unwrap();
-        for source in [
-            &state.source,
-            &betting.source,
-            &betting_amount.source,
-            &round.source,
-            &settlement.source,
-        ] {
-            assert!(source.contains("constructor:\n    assert.eq edition 0u16;"));
-        }
-        assert!(state_program.imports().is_empty());
-        assert_eq!(
-            betting_program
-                .imports()
-                .keys()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            [STATE_PROGRAM.to_owned()]
-        );
-        for program in [betting_amount_program, round_program, settlement_program] {
-            assert_eq!(
-                program
-                    .imports()
-                    .keys()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-                [STATE_PROGRAM.to_owned()]
-            );
+        let programs = canonical_program_artifacts().unwrap();
+        assert_eq!(programs.len(), 15);
+        assert_eq!(programs[0].program_id, STATE_PROGRAM);
+        assert_eq!(programs[1].program_id, BETTING_PROGRAM);
+        for (index, program) in programs.iter().enumerate() {
+            assert_ne!(program.digest, [0; 32]);
+            assert!(program
+                .source
+                .contains("constructor:\n    assert.eq edition 0u16;"));
+            let parsed = Program::<MainnetV0>::from_str(&program.source).unwrap();
+            if index == 0 {
+                assert!(parsed.imports().is_empty());
+            } else {
+                assert_eq!(
+                    parsed
+                        .imports()
+                        .keys()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                    [STATE_PROGRAM.to_owned()]
+                );
+            }
         }
 
         let root = temp_root("program-digest");
         let keys = root.join("keys");
         write_test_keys(&keys);
         let manifest = AleoDeploymentManifest::from_product_key_directory(&keys).unwrap();
-        assert_eq!(manifest.state_program_digest, state.digest);
-        assert_eq!(manifest.betting_program_digest, betting.digest);
-        assert_eq!(manifest.betting_amount_program_digest, betting_amount.digest);
-        assert_eq!(manifest.round_program_digest, round.digest);
-        assert_eq!(manifest.settlement_program_digest, settlement.digest);
+        assert_eq!(manifest.state_program_digest, programs[0].digest);
+        assert_eq!(manifest.betting_program_digest, programs[1].digest);
+        assert_eq!(
+            manifest.settlement_showdown_terminal_rit_program_digest,
+            programs[14].digest
+        );
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn compiled_specs_match_rust_and_leo_abi() {
         let betting_source = BETTING_PROGRAM_SOURCE;
-        let betting_amount_source = BETTING_AMOUNT_PROGRAM_SOURCE;
+        let betting_raise_source = BETTING_RAISE_PROGRAM_SOURCE;
+        let betting_bet_source = BETTING_BET_PROGRAM_SOURCE;
+        let betting_reveal_source = BETTING_REVEAL_PROGRAM_SOURCE;
         let state_source = include_str!("../../aleo-varuna/leo/zgame_poker_state_v1.aleo");
-        let round_source = include_str!("../../aleo-varuna/leo/zgame_poker_round_v1.aleo");
-        let settlement_source =
-            include_str!("../../aleo-varuna/leo/zgame_poker_settlement_v1.aleo");
+        let round_check_source =
+            include_str!("../../aleo-varuna/leo/zgame_poker_round_check_v1.aleo");
+        let round_call_source =
+            include_str!("../../aleo-varuna/leo/zgame_poker_round_call_v1.aleo");
+        let round_fold_source =
+            include_str!("../../aleo-varuna/leo/zgame_poker_round_fold_v1.aleo");
+        let settlement_timeout_continue_source = SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM_SOURCE;
+        let settlement_timeout_terminal_source = SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM_SOURCE;
+        let settlement_next_hand_source = SETTLEMENT_NEXT_HAND_PROGRAM_SOURCE;
+        let settlement_showdown_ready_source = SETTLEMENT_SHOWDOWN_READY_PROGRAM_SOURCE;
+        let settlement_showdown_ready_rit_source = SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM_SOURCE;
+        let settlement_showdown_terminal_source = SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM_SOURCE;
+        let settlement_showdown_terminal_rit_source =
+            SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM_SOURCE;
         Program::<MainnetV0>::from_str(betting_source).expect("parse betting program");
-        Program::<MainnetV0>::from_str(betting_amount_source).expect("parse betting amount program");
+        Program::<MainnetV0>::from_str(betting_raise_source).expect("parse betting raise program");
+        Program::<MainnetV0>::from_str(betting_bet_source).expect("parse betting bet program");
+        Program::<MainnetV0>::from_str(betting_reveal_source)
+            .expect("parse betting reveal program");
         Program::<MainnetV0>::from_str(state_source).expect("parse state program");
-        Program::<MainnetV0>::from_str(round_source).expect("parse round program");
-        Program::<MainnetV0>::from_str(settlement_source).expect("parse settlement program");
+        Program::<MainnetV0>::from_str(round_check_source).expect("parse round check program");
+        Program::<MainnetV0>::from_str(round_call_source).expect("parse round call program");
+        Program::<MainnetV0>::from_str(round_fold_source).expect("parse round fold program");
+        for source in [
+            settlement_timeout_continue_source,
+            settlement_timeout_terminal_source,
+            settlement_next_hand_source,
+            settlement_showdown_ready_source,
+            settlement_showdown_ready_rit_source,
+            settlement_showdown_terminal_source,
+            settlement_showdown_terminal_rit_source,
+        ] {
+            Program::<MainnetV0>::from_str(source).expect("parse settlement verifier program");
+        }
 
         assert_eq!(relation_specs().len(), 16);
         for spec in relation_specs() {
             let verifier_source = match spec.leo_program {
                 BETTING_PROGRAM => betting_source,
-                BETTING_AMOUNT_PROGRAM => betting_amount_source,
-                ROUND_PROGRAM => round_source,
-                SETTLEMENT_PROGRAM => settlement_source,
+                BETTING_RAISE_PROGRAM => betting_raise_source,
+                BETTING_BET_PROGRAM => betting_bet_source,
+                BETTING_REVEAL_PROGRAM => betting_reveal_source,
+                ROUND_CHECK_PROGRAM => round_check_source,
+                ROUND_CALL_PROGRAM => round_call_source,
+                ROUND_FOLD_PROGRAM => round_fold_source,
+                SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM => settlement_timeout_continue_source,
+                SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM => settlement_timeout_terminal_source,
+                SETTLEMENT_NEXT_HAND_PROGRAM => settlement_next_hand_source,
+                SETTLEMENT_SHOWDOWN_READY_PROGRAM => settlement_showdown_ready_source,
+                SETTLEMENT_SHOWDOWN_READY_RIT_PROGRAM => settlement_showdown_ready_rit_source,
+                SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM => settlement_showdown_terminal_source,
+                SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM => settlement_showdown_terminal_rit_source,
                 other => panic!("unknown verifier program {other}"),
             };
             assert_eq!(
@@ -1442,10 +1733,8 @@ mod tests {
                 ));
                 assert!(state_source.contains("assert.eq r5.authority_kind 3u8;"));
                 assert!(state_source.contains("assert.eq r0.authority 0field;"));
-                assert!(
-                    state_source
-                        .contains("async commit_showdown_terminal_v1 r0 r1 self.caller into r2;")
-                );
+                assert!(state_source
+                    .contains("async commit_showdown_terminal_v1 r0 r1 self.caller into r2;"));
             }
             if let Some(overlay) = spec.overlay {
                 assert!(verifier_source.contains(&format!("mapping {}:", overlay.vk_mapping)));
@@ -1478,13 +1767,11 @@ mod tests {
             field_digest(check_continue_circuit_id()).unwrap()
         );
         assert_ne!(check.parent.manifest_digest, [0; 32]);
-        assert!(
-            !registry
-                .load_proving_key(RelationKind::CheckContinue)
-                .unwrap()
-                .bytes
-                .is_empty()
-        );
+        assert!(!registry
+            .load_proving_key(RelationKind::CheckContinue)
+            .unwrap()
+            .bytes
+            .is_empty());
 
         let _ = fs::remove_dir_all(root);
     }
