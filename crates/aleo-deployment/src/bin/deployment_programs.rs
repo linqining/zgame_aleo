@@ -7,7 +7,7 @@ use std::{
 
 use aleo_deployment::{DEPLOYMENT_NETWORK, canonical_program_artifacts};
 
-const LEO_VERSION: &str = "4.2.0";
+const LEO_VERSION: &str = "4.4.1";
 const DEPLOY_HELPER_PROGRAM: &str = "zgame_deploy_helper_v1.aleo";
 
 fn main() -> ExitCode {

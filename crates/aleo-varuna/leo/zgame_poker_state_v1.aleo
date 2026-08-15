@@ -4,6 +4,9 @@
 
 program zgame_poker_state_v1.aleo;
 
+constructor:
+    assert.eq edition 0u16;
+
 struct table_head_state_v1:
     state_root as field;
     lifecycle_root as field;

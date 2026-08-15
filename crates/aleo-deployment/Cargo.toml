@@ -6,12 +6,19 @@ license.workspace = true
 description = "Authenticated Aleo-native Varuna deployment manifests and key artifacts"
 
 [dependencies]
+anyhow = "1"
 aleo-coordinator = { path = "../aleo-coordinator" }
 aleo-finality = { path = "../aleo-finality" }
 aleo-varuna = { path = "../aleo-varuna" }
 blake2.workspace = true
 borsh.workspace = true
 hex.workspace = true
+rand10 = { package = "rand", version = "0.10" }
+serde_json.workspace = true
 snarkvm-console.workspace = true
+snarkvm-ledger-block.workspace = true
+snarkvm-ledger-query.workspace = true
+snarkvm-ledger-store.workspace = true
+snarkvm-synthesizer.workspace = true
 snarkvm-synthesizer-program.workspace = true
 thiserror.workspace = true

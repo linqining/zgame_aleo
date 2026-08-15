@@ -23,6 +23,8 @@ borsh = { version = "1.5", features = ["derive"] }
 thiserror = "2"
 snarkvm-circuit = "=4.7.3"
 snarkvm-console = "=4.7.3"
+snarkvm-ledger-block = "=4.7.3"
+snarkvm-ledger-query = "=4.7.3"
 snarkvm-ledger-store = { version = "=4.7.3", features = ["history"] }
 snarkvm-synthesizer = { version = "=4.7.3", features = ["history"] }
 snarkvm-synthesizer-program = "=4.7.3"

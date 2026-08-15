@@ -1230,6 +1230,14 @@ mod tests {
         let betting_program = Program::<MainnetV0>::from_str(&betting.source).unwrap();
         let round_program = Program::<MainnetV0>::from_str(&round.source).unwrap();
         let settlement_program = Program::<MainnetV0>::from_str(&settlement.source).unwrap();
+        for source in [
+            &state.source,
+            &betting.source,
+            &round.source,
+            &settlement.source,
+        ] {
+            assert!(source.contains("constructor:\n    assert.eq edition 0u16;"));
+        }
         assert!(state_program.imports().is_empty());
         assert_eq!(
             betting_program

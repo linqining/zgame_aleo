@@ -4,6 +4,9 @@ import zgame_poker_state_v1.aleo;
 
 program zgame_poker_round_v1.aleo;
 
+constructor:
+    assert.eq edition 0u16;
+
 mapping initialized:
     key as u8.public;
     value as boolean.public;
@@ -264,5 +267,4 @@ finalize apply_fold_terminal_v1:
     snark.verify r13 29u8 r0 r1 into r14;
     assert.eq r14 true;
     await r6;
-
 

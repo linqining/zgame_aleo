@@ -89,7 +89,7 @@ deployment manifest commits the same canonical program digests, so a manifest
 cannot authenticate a different state kernel or verifier wrapper under the same
 program names.
 
-The output is also a Leo 4.2 deployment package. The helper program exists only
+The output is also a Leo 4.4 deployment package. The helper program exists only
 to make Leo load the four local AVM dependencies and must always be skipped:
 
 ```bash
