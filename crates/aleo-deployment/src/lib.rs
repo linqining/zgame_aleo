@@ -20,21 +20,20 @@ use aleo_coordinator::{
 };
 use aleo_finality::Digest;
 use aleo_varuna::{
-    bet_continue_circuit_id, betting_timeout_continue_circuit_id,
-    betting_timeout_terminal_circuit_id, call_continue_circuit_id, call_round_advance_circuit_id,
-    call_round_advance_overlay_circuit_id, check_continue_circuit_id,
-    check_round_advance_circuit_id, fold_continue_circuit_id, fold_uncontested_terminal_circuit_id,
-    next_hand_circuit_id, raise_continue_circuit_id, reveal_complete_circuit_id,
-    round_advance_overlay_circuit_id, showdown_ready_circuit_id, showdown_ready_rit_circuit_id,
-    showdown_terminal_circuit_id, showdown_terminal_rit_circuit_id, NativeField,
-    BETTING_TIMEOUT_CONTINUE_PUBLIC_INPUT_COUNT, BETTING_TIMEOUT_TERMINAL_PUBLIC_INPUT_COUNT,
-    BET_CONTINUE_PUBLIC_INPUT_COUNT, CALL_CONTINUE_PUBLIC_INPUT_COUNT,
+    BET_CONTINUE_PUBLIC_INPUT_COUNT, BETTING_TIMEOUT_CONTINUE_PUBLIC_INPUT_COUNT,
+    BETTING_TIMEOUT_TERMINAL_PUBLIC_INPUT_COUNT, CALL_CONTINUE_PUBLIC_INPUT_COUNT,
     CALL_ROUND_ADVANCE_PUBLIC_INPUT_COUNT, CHECK_CONTINUE_PUBLIC_INPUT_COUNT,
     CHECK_ROUND_ADVANCE_PUBLIC_INPUT_COUNT, FOLD_CONTINUE_PUBLIC_INPUT_COUNT,
-    FOLD_UNCONTESTED_TERMINAL_PUBLIC_INPUT_COUNT, NEXT_HAND_PUBLIC_INPUT_COUNT,
+    FOLD_UNCONTESTED_TERMINAL_PUBLIC_INPUT_COUNT, NEXT_HAND_PUBLIC_INPUT_COUNT, NativeField,
     RAISE_CONTINUE_PUBLIC_INPUT_COUNT, REVEAL_COMPLETE_PUBLIC_INPUT_COUNT,
     ROUND_ADVANCE_OVERLAY_PUBLIC_INPUT_COUNT, SHOWDOWN_READY_PUBLIC_INPUT_COUNT,
-    SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT,
+    SHOWDOWN_TERMINAL_PUBLIC_INPUT_COUNT, bet_continue_circuit_id,
+    betting_timeout_continue_circuit_id, betting_timeout_terminal_circuit_id,
+    call_continue_circuit_id, call_round_advance_circuit_id, call_round_advance_overlay_circuit_id,
+    check_continue_circuit_id, check_round_advance_circuit_id, fold_continue_circuit_id,
+    fold_uncontested_terminal_circuit_id, next_hand_circuit_id, raise_continue_circuit_id,
+    reveal_complete_circuit_id, round_advance_overlay_circuit_id, showdown_ready_circuit_id,
+    showdown_ready_rit_circuit_id, showdown_terminal_circuit_id, showdown_terminal_rit_circuit_id,
 };
 use blake2::{Blake2b512, Digest as BlakeDigest};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -53,6 +52,9 @@ pub const BETTING_RAISE_PROGRAM: &str = "zgame_poker_betting_raise_v1.aleo";
 pub const BETTING_BET_PROGRAM: &str = "zgame_poker_betting_bet_v1.aleo";
 pub const BETTING_REVEAL_PROGRAM: &str = "zgame_poker_betting_reveal_v1.aleo";
 pub const STATE_PROGRAM: &str = "zgame_poker_state_v1.aleo";
+/// Standalone receipt program used by server gameplay. It is intentionally
+/// outside the Varuna relation manifest because it does not verify a proof.
+pub const SERVER_SETTLEMENT_PROGRAM: &str = "zgame_poker_settlement_v1.aleo";
 pub const ROUND_CHECK_PROGRAM: &str = "zgame_poker_round_check_v1.aleo";
 pub const ROUND_CALL_PROGRAM: &str = "zgame_poker_round_call_v1.aleo";
 pub const ROUND_FOLD_PROGRAM: &str = "zgame_poker_round_fold_v1.aleo";
@@ -65,6 +67,8 @@ pub const SETTLEMENT_SHOWDOWN_TERMINAL_PROGRAM: &str = "zgame_stl_std_v1.aleo";
 pub const SETTLEMENT_SHOWDOWN_TERMINAL_RIT_PROGRAM: &str = "zgame_stl_str_v1.aleo";
 pub const STATE_PROGRAM_SOURCE: &str =
     include_str!("../../aleo-varuna/leo/zgame_poker_state_v1.aleo");
+pub const SERVER_SETTLEMENT_PROGRAM_SOURCE: &str =
+    include_str!("../../aleo-varuna/leo/zgame_poker_settlement_v1.aleo");
 pub const BETTING_PROGRAM_SOURCE: &str =
     include_str!("../../aleo-varuna/leo/zgame_poker_betting_core_v1.aleo");
 pub const BETTING_RAISE_PROGRAM_SOURCE: &str =
@@ -746,8 +750,23 @@ impl AleoDeploymentManifest {
             relation.overlay_vk_mapping = spec.overlay.map(|overlay| overlay.vk_mapping.into());
             relation.manifest_digest = relation_manifest_digest(relation)?;
         }
-        let [state, betting, betting_raise, betting_bet, betting_reveal, round_check, round_call, round_fold, settlement_timeout_continue, settlement_timeout_terminal, settlement_next_hand, settlement_showdown_ready, settlement_showdown_ready_rit, settlement_showdown_terminal, settlement_showdown_terminal_rit] =
-            canonical_program_artifacts()?;
+        let [
+            state,
+            betting,
+            betting_raise,
+            betting_bet,
+            betting_reveal,
+            round_check,
+            round_call,
+            round_fold,
+            settlement_timeout_continue,
+            settlement_timeout_terminal,
+            settlement_next_hand,
+            settlement_showdown_ready,
+            settlement_showdown_ready_rit,
+            settlement_showdown_terminal,
+            settlement_showdown_terminal_rit,
+        ] = canonical_program_artifacts()?;
         let manifest = Self {
             schema_version: DEPLOYMENT_MANIFEST_SCHEMA_VERSION,
             network: DEPLOYMENT_NETWORK.into(),
@@ -813,8 +832,23 @@ impl AleoDeploymentManifest {
                 "deployment must contain at least one relation".into(),
             ));
         }
-        let [state_program, betting_program, betting_raise_program, betting_bet_program, betting_reveal_program, round_check_program, round_call_program, round_fold_program, settlement_timeout_continue_program, settlement_timeout_terminal_program, settlement_next_hand_program, settlement_showdown_ready_program, settlement_showdown_ready_rit_program, settlement_showdown_terminal_program, settlement_showdown_terminal_rit_program] =
-            canonical_program_artifacts()?;
+        let [
+            state_program,
+            betting_program,
+            betting_raise_program,
+            betting_bet_program,
+            betting_reveal_program,
+            round_check_program,
+            round_call_program,
+            round_fold_program,
+            settlement_timeout_continue_program,
+            settlement_timeout_terminal_program,
+            settlement_next_hand_program,
+            settlement_showdown_ready_program,
+            settlement_showdown_ready_rit_program,
+            settlement_showdown_terminal_program,
+            settlement_showdown_terminal_rit_program,
+        ] = canonical_program_artifacts()?;
         let mut relations = Vec::with_capacity(selected.len());
         for relation in selected {
             let spec = relation_specs()
@@ -895,8 +929,23 @@ impl AleoDeploymentManifest {
     }
 
     fn validate_shape(&self) -> Result<()> {
-        let [state_program, betting_program, betting_raise_program, betting_bet_program, betting_reveal_program, round_check_program, round_call_program, round_fold_program, settlement_timeout_continue_program, settlement_timeout_terminal_program, settlement_next_hand_program, settlement_showdown_ready_program, settlement_showdown_ready_rit_program, settlement_showdown_terminal_program, settlement_showdown_terminal_rit_program] =
-            canonical_program_artifacts()?;
+        let [
+            state_program,
+            betting_program,
+            betting_raise_program,
+            betting_bet_program,
+            betting_reveal_program,
+            round_check_program,
+            round_call_program,
+            round_fold_program,
+            settlement_timeout_continue_program,
+            settlement_timeout_terminal_program,
+            settlement_next_hand_program,
+            settlement_showdown_ready_program,
+            settlement_showdown_ready_rit_program,
+            settlement_showdown_terminal_program,
+            settlement_showdown_terminal_rit_program,
+        ] = canonical_program_artifacts()?;
         if self.schema_version != DEPLOYMENT_MANIFEST_SCHEMA_VERSION
             || self.network != DEPLOYMENT_NETWORK
             || self.state_program != STATE_PROGRAM
@@ -1222,8 +1271,23 @@ fn validate_relation_metadata(relation: &ManifestRelation) -> Result<()> {
 }
 
 fn relation_manifest_digest(relation: &ManifestRelation) -> Result<Digest> {
-    let [state_program, betting_program, betting_raise_program, betting_bet_program, betting_reveal_program, round_check_program, round_call_program, round_fold_program, settlement_timeout_continue_program, settlement_timeout_terminal_program, settlement_next_hand_program, settlement_showdown_ready_program, settlement_showdown_ready_rit_program, settlement_showdown_terminal_program, settlement_showdown_terminal_rit_program] =
-        canonical_program_artifacts()?;
+    let [
+        state_program,
+        betting_program,
+        betting_raise_program,
+        betting_bet_program,
+        betting_reveal_program,
+        round_check_program,
+        round_call_program,
+        round_fold_program,
+        settlement_timeout_continue_program,
+        settlement_timeout_terminal_program,
+        settlement_next_hand_program,
+        settlement_showdown_ready_program,
+        settlement_showdown_ready_rit_program,
+        settlement_showdown_terminal_program,
+        settlement_showdown_terminal_rit_program,
+    ] = canonical_program_artifacts()?;
     let mut fields = vec![
         ConsoleField::<MainnetV0>::new_domain_separator(MANIFEST_DIGEST_DOMAIN),
         NativeField::from_u16(DEPLOYMENT_MANIFEST_SCHEMA_VERSION),
@@ -1511,9 +1575,11 @@ mod tests {
         assert_eq!(programs[1].program_id, BETTING_PROGRAM);
         for (index, program) in programs.iter().enumerate() {
             assert_ne!(program.digest, [0; 32]);
-            assert!(program
-                .source
-                .contains("constructor:\n    assert.eq edition 0u16;"));
+            assert!(
+                program
+                    .source
+                    .contains("constructor:\n    assert.eq edition 0u16;")
+            );
             let parsed = Program::<MainnetV0>::from_str(&program.source).unwrap();
             if index == 0 {
                 assert!(parsed.imports().is_empty());
@@ -1543,18 +1609,22 @@ mod tests {
     }
 
     #[test]
+    fn server_settlement_program_is_parseable_and_stable() {
+        let parsed = Program::<MainnetV0>::from_str(SERVER_SETTLEMENT_PROGRAM_SOURCE).unwrap();
+        assert_eq!(parsed.id().to_string(), SERVER_SETTLEMENT_PROGRAM);
+        assert!(SERVER_SETTLEMENT_PROGRAM_SOURCE.contains("settle_v1"));
+    }
+
+    #[test]
     fn compiled_specs_match_rust_and_leo_abi() {
         let betting_source = BETTING_PROGRAM_SOURCE;
         let betting_raise_source = BETTING_RAISE_PROGRAM_SOURCE;
         let betting_bet_source = BETTING_BET_PROGRAM_SOURCE;
         let betting_reveal_source = BETTING_REVEAL_PROGRAM_SOURCE;
         let state_source = include_str!("../../aleo-varuna/leo/zgame_poker_state_v1.aleo");
-        let round_check_source =
-            include_str!("../../aleo-varuna/leo/zgame_poker_round_check_v1.aleo");
-        let round_call_source =
-            include_str!("../../aleo-varuna/leo/zgame_poker_round_call_v1.aleo");
-        let round_fold_source =
-            include_str!("../../aleo-varuna/leo/zgame_poker_round_fold_v1.aleo");
+        let round_check_source = ROUND_CHECK_PROGRAM_SOURCE;
+        let round_call_source = ROUND_CALL_PROGRAM_SOURCE;
+        let round_fold_source = ROUND_FOLD_PROGRAM_SOURCE;
         let settlement_timeout_continue_source = SETTLEMENT_TIMEOUT_CONTINUE_PROGRAM_SOURCE;
         let settlement_timeout_terminal_source = SETTLEMENT_TIMEOUT_TERMINAL_PROGRAM_SOURCE;
         let settlement_next_hand_source = SETTLEMENT_NEXT_HAND_PROGRAM_SOURCE;
@@ -1638,7 +1708,12 @@ mod tests {
                 .split_once(&format!("function {}:", spec.leo_function))
                 .map(|(_, tail)| tail)
                 .and_then(|tail| tail.split_once("finalize ").map(|(body, _)| body))
-                .expect("compiled Leo function body");
+                .unwrap_or_else(|| {
+                    panic!(
+                        "compiled Leo function body is missing for {:?} ({})",
+                        spec.relation, spec.leo_function
+                    )
+                });
             let expected_inputs = spec.leo_argument_kinds.len();
             assert_eq!(
                 function_body
@@ -1733,8 +1808,10 @@ mod tests {
                 ));
                 assert!(state_source.contains("assert.eq r5.authority_kind 3u8;"));
                 assert!(state_source.contains("assert.eq r0.authority 0field;"));
-                assert!(state_source
-                    .contains("async commit_showdown_terminal_v1 r0 r1 self.caller into r2;"));
+                assert!(
+                    state_source
+                        .contains("async commit_showdown_terminal_v1 r0 r1 self.caller into r2;")
+                );
             }
             if let Some(overlay) = spec.overlay {
                 assert!(verifier_source.contains(&format!("mapping {}:", overlay.vk_mapping)));
@@ -1767,11 +1844,13 @@ mod tests {
             field_digest(check_continue_circuit_id()).unwrap()
         );
         assert_ne!(check.parent.manifest_digest, [0; 32]);
-        assert!(!registry
-            .load_proving_key(RelationKind::CheckContinue)
-            .unwrap()
-            .bytes
-            .is_empty());
+        assert!(
+            !registry
+                .load_proving_key(RelationKind::CheckContinue)
+                .unwrap()
+                .bytes
+                .is_empty()
+        );
 
         let _ = fs::remove_dir_all(root);
     }

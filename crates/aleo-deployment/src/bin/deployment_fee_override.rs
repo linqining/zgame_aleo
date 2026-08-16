@@ -6,11 +6,7 @@
 //! fee. The resulting transaction is canonical and can be broadcast through a
 //! normal Aleo REST endpoint.
 
-use std::{
-    fs,
-    path::PathBuf,
-    str::FromStr,
-};
+use std::{fs, path::PathBuf, str::FromStr};
 
 use rand10::rng;
 use snarkvm_console::{
@@ -21,10 +17,7 @@ use snarkvm_console::{
 };
 use snarkvm_ledger_block::Transaction;
 use snarkvm_ledger_query::{QueryTrait, RestQuery};
-use snarkvm_ledger_store::{
-    ConsensusStore,
-    helpers::memory::ConsensusMemory,
-};
+use snarkvm_ledger_store::{ConsensusStore, helpers::memory::ConsensusMemory};
 use snarkvm_synthesizer::VM;
 use snarkvm_synthesizer_program::Program;
 
@@ -66,7 +59,14 @@ impl QueryTrait<TestnetV0> for PublicTestnetQuery {
 
 fn main() -> Result<(), String> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let [program_path, private_key_path, base_fee, output_path, dependencies @ ..] = args.as_slice() else {
+    let [
+        program_path,
+        private_key_path,
+        base_fee,
+        output_path,
+        dependencies @ ..,
+    ] = args.as_slice()
+    else {
         return Err(
             "usage: deployment_fee_override <program.aleo> <private-key-file> <base-fee-microcredits> <new-output-transaction.json> [confirmed-dependency-transaction.json ...]".into(),
         );
@@ -88,7 +88,12 @@ fn main() -> Result<(), String> {
 
     let private_key = PrivateKey::<TestnetV0>::from_str(
         fs::read_to_string(&private_key_path)
-            .map_err(|error| format!("read private key file {}: {error}", private_key_path.display()))?
+            .map_err(|error| {
+                format!(
+                    "read private key file {}: {error}",
+                    private_key_path.display()
+                )
+            })?
             .trim(),
     )
     .map_err(|error| format!("parse Testnet private key: {error}"))?;
@@ -108,10 +113,19 @@ fn main() -> Result<(), String> {
     for dependency_path in dependencies {
         let dependency_path = PathBuf::from(dependency_path);
         let transaction = serde_json::from_str::<Transaction<TestnetV0>>(
-            &fs::read_to_string(&dependency_path)
-                .map_err(|error| format!("read dependency transaction {}: {error}", dependency_path.display()))?,
+            &fs::read_to_string(&dependency_path).map_err(|error| {
+                format!(
+                    "read dependency transaction {}: {error}",
+                    dependency_path.display()
+                )
+            })?,
         )
-        .map_err(|error| format!("parse dependency transaction {}: {error}", dependency_path.display()))?;
+        .map_err(|error| {
+            format!(
+                "parse dependency transaction {}: {error}",
+                dependency_path.display()
+            )
+        })?;
         let deployment = transaction.deployment().ok_or_else(|| {
             format!(
                 "dependency transaction {} is not a deployment",
@@ -141,8 +155,12 @@ fn main() -> Result<(), String> {
 
     let encoded = serde_json::to_vec_pretty(&transaction)
         .map_err(|error| format!("encode deployment transaction: {error}"))?;
-    fs::write(&output_path, encoded)
-        .map_err(|error| format!("write deployment transaction {}: {error}", output_path.display()))?;
+    fs::write(&output_path, encoded).map_err(|error| {
+        format!(
+            "write deployment transaction {}: {error}",
+            output_path.display()
+        )
+    })?;
 
     let program_id = program.id();
     println!("program={program_id}");

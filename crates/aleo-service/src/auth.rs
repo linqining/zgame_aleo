@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use snarkvm_console::{
     account::{Address, Signature},
-    network::{MainnetV0, TestnetV0},
+    network::{MainnetV0, Network, TestnetV0},
+    prelude::{FromBytes, ToBytes},
 };
 use thiserror::Error;
 
@@ -260,14 +261,42 @@ fn verify_wallet_signature(
     match network {
         AleoNetwork::Mainnet => Address::<MainnetV0>::from_str(address)
             .ok()
-            .zip(Signature::<MainnetV0>::from_str(signature).ok())
+            .zip(canonical_signature::<MainnetV0>(signature))
             .is_some_and(|(address, signature)| signature.verify_bytes(&address, statement)),
         AleoNetwork::Testnet => Address::<TestnetV0>::from_str(address)
             .ok()
-            .zip(Signature::<TestnetV0>::from_str(signature).ok())
+            .zip(canonical_signature::<TestnetV0>(signature))
             .is_some_and(|(address, signature)| signature.verify_bytes(&address, statement)),
         AleoNetwork::Mock => signature == format!("mock-signature:{nonce}"),
     }
+}
+
+/// Convert a browser-wallet signature to canonical Aleo `sign1...` text.
+///
+/// Wallet adapters may return the canonical text encoded as UTF-8 or the
+/// underlying snarkVM little-endian bytes. The latter must cross HTTP using
+/// `signbytes:<hex>`. Decoding is deliberately strict: the supplied bytes must
+/// round-trip exactly through snarkVM before they are accepted.
+pub fn canonical_wallet_signature(network: AleoNetwork, value: &str) -> Result<String, AuthError> {
+    match network {
+        AleoNetwork::Mainnet => canonical_signature::<MainnetV0>(value)
+            .map(|signature| signature.to_string())
+            .ok_or(AuthError::InvalidSignature),
+        AleoNetwork::Testnet => canonical_signature::<TestnetV0>(value)
+            .map(|signature| signature.to_string())
+            .ok_or(AuthError::InvalidSignature),
+        AleoNetwork::Mock if value.starts_with("mock-") => Ok(value.into()),
+        AleoNetwork::Mock => Err(AuthError::InvalidSignature),
+    }
+}
+
+fn canonical_signature<N: Network>(value: &str) -> Option<Signature<N>> {
+    if let Ok(signature) = Signature::<N>::from_str(value) {
+        return Some(signature);
+    }
+    let bytes = hex::decode(value.strip_prefix("signbytes:")?).ok()?;
+    let signature = Signature::<N>::from_bytes_le(&bytes).ok()?;
+    (signature.to_bytes_le().ok()? == bytes).then_some(signature)
 }
 
 fn random_nonce() -> String {
@@ -352,6 +381,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn raw_snarkvm_signature_transport_is_canonicalized_strictly() {
+        let mut rng = TestRng::default();
+        let private_key = PrivateKey::<TestnetV0>::new(&mut rng).unwrap();
+        let signature = private_key.sign_bytes(b"action-auth", &mut rng).unwrap();
+        let raw = format!(
+            "signbytes:{}",
+            hex::encode(signature.to_bytes_le().unwrap())
+        );
+        assert_eq!(
+            canonical_wallet_signature(AleoNetwork::Testnet, &raw).unwrap(),
+            signature.to_string()
+        );
+        assert!(canonical_wallet_signature(AleoNetwork::Testnet, "signbytes:00").is_err());
     }
 
     #[test]

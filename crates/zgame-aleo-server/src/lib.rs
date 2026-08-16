@@ -8,8 +8,8 @@ use std::{
     path::{Path as StdPath, PathBuf},
     str::FromStr,
     sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -32,7 +32,7 @@ use aleo_runtime::{
 };
 use aleo_service::auth::{
     AleoNetwork, AuthError, ChallengeResponse, SessionClaims, SessionRequest, SessionResponse,
-    WalletAuth,
+    WalletAuth, canonical_wallet_signature,
 };
 use aleo_service::{
     CoordinatorService, betting_action_statement, build_betting_action_admission,
@@ -62,6 +62,8 @@ use snarkvm_console::{
     prelude::{FromBytes, ToBytes, ToField},
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
+
+mod server_holdem;
 
 /// A Testnet action can spend minutes proving and waiting for inclusion.
 /// Ten blocks causes otherwise valid actions to expire before their execution
@@ -107,7 +109,22 @@ pub struct ServerConfig {
     pub minimum_confirmations: u32,
     pub betting_timeout_blocks: u32,
     pub reveal_timeout_blocks: u32,
+    /// Wall-clock timeout used only by the off-chain server gameplay mode.
+    pub server_turn_timeout_seconds: u64,
+    /// `server` keeps betting and street transitions off-chain. `proof`
+    /// preserves the original Aleo-native proving pipeline.
+    pub gameplay_mode: GameplayMode,
     pub proving: Option<ProvingConfig>,
+    /// Executor used for the one settlement receipt emitted by server mode.
+    /// It is deliberately independent from the proof worker configuration.
+    pub settlement_execution: Option<ExecutionConfig>,
+    pub settlement_program: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameplayMode {
+    Server,
+    Proof,
 }
 
 #[derive(Clone)]
@@ -176,11 +193,34 @@ impl ServerConfig {
             "ZGAME_ALEO_REVEAL_TIMEOUT_BLOCKS",
             DEFAULT_REVEAL_TIMEOUT_BLOCKS,
         )?;
+        let server_turn_timeout_seconds =
+            parse_positive_env("ZGAME_ALEO_SERVER_TURN_TIMEOUT_SECONDS", 90)?;
+        let gameplay_mode = match std::env::var("ZGAME_ALEO_GAMEPLAY_MODE")
+            .unwrap_or_else(|_| "server".into())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "server" | "offchain" => GameplayMode::Server,
+            "proof" | "aleo" => GameplayMode::Proof,
+            value => {
+                return Err(ServerError::ProvingConfig(format!(
+                    "ZGAME_ALEO_GAMEPLAY_MODE must be server or proof; received {value}"
+                )));
+            }
+        };
         let proving = ProvingConfig::from_env(
             &rpc_url,
             inclusion_observer_rpc_url.clone(),
             minimum_confirmations,
+            gameplay_mode == GameplayMode::Proof,
         )?;
+        let standalone_execution = standalone_execution_config(&rpc_url, minimum_confirmations)?;
+        let settlement_execution = proving
+            .as_ref()
+            .and_then(|value| value.execution.clone())
+            .or(standalone_execution);
+        let settlement_program = std::env::var("ZGAME_ALEO_SETTLEMENT_PROGRAM")
+            .unwrap_or_else(|_| "zgame_poker_settlement_v1.aleo".into());
         Ok(Self {
             bind_addr,
             network,
@@ -192,9 +232,42 @@ impl ServerConfig {
             minimum_confirmations,
             betting_timeout_blocks,
             reveal_timeout_blocks,
+            server_turn_timeout_seconds,
+            gameplay_mode,
             proving,
+            settlement_execution,
+            settlement_program,
         })
     }
+}
+
+fn standalone_execution_config(
+    rpc_url: &str,
+    minimum_confirmations: u32,
+) -> Result<Option<ExecutionConfig>, ServerError> {
+    let private_key = std::env::var("ZGAME_ALEO_SETTLEMENT_PRIVATE_KEY")
+        .ok()
+        .or_else(|| std::env::var("ZGAME_ALEO_EXECUTOR_PRIVATE_KEY").ok())
+        .filter(|value| !value.trim().is_empty());
+    let Some(private_key) = private_key else {
+        return Ok(None);
+    };
+    Ok(Some(ExecutionConfig {
+        leo_bin: PathBuf::from(
+            std::env::var_os("ZGAME_ALEO_LEO_BIN").unwrap_or_else(|| "leo".into()),
+        ),
+        private_key,
+        rpc_url: rpc_url.to_owned(),
+        minimum_confirmations,
+        poll_interval: Duration::from_millis(parse_positive_env(
+            "ZGAME_ALEO_SETTLEMENT_POLL_MS",
+            1_000,
+        )?),
+        priority_fee_microcredits: parse_nonnegative_env(
+            "ZGAME_ALEO_SETTLEMENT_PRIORITY_FEE_MICROCREDITS",
+            0,
+        )?,
+    }))
 }
 
 impl ProvingConfig {
@@ -202,7 +275,15 @@ impl ProvingConfig {
         rpc_url: &str,
         inclusion_observer_rpc_url: Option<String>,
         minimum_confirmations: u32,
+        require_manifest: bool,
     ) -> Result<Option<Self>, ServerError> {
+        // Server gameplay never starts a proving runtime. Keep the proof
+        // deployment surface completely out of this mode, even when an old
+        // host environment still contains a manifest or key-directory
+        // setting from the former proof backend.
+        if !require_manifest {
+            return Ok(None);
+        }
         let manifest = std::env::var_os("ZGAME_ALEO_DEPLOYMENT_MANIFEST");
         let related = [
             "ZGAME_ALEO_DATA_DIR",
@@ -218,7 +299,9 @@ impl ProvingConfig {
             "ZGAME_ALEO_PRIORITY_FEE_MICROCREDITS",
         ];
         if manifest.is_none() {
-            if let Some(name) = related.iter().find(|name| std::env::var_os(name).is_some()) {
+            if require_manifest
+                && let Some(name) = related.iter().find(|name| std::env::var_os(name).is_some())
+            {
                 return Err(ServerError::ProvingConfig(format!(
                     "ZGAME_ALEO_DEPLOYMENT_MANIFEST is required when {name} is set"
                 )));
@@ -381,29 +464,62 @@ struct GameStore {
     mock_jobs: HashMap<String, StoredJob>,
     nonce: u64,
     snapshot_path: Option<PathBuf>,
+    sync_persistence: bool,
 }
 
 impl GameStore {
+    #[cfg(test)]
     fn open(snapshot_path: Option<PathBuf>) -> Result<Self, ServerError> {
+        Self::open_with_sync(snapshot_path, true)
+    }
+
+    fn open_with_sync(
+        snapshot_path: Option<PathBuf>,
+        sync_persistence: bool,
+    ) -> Result<Self, ServerError> {
         let Some(path) = snapshot_path else {
-            return Ok(Self::default());
+            return Ok(Self {
+                sync_persistence,
+                ..Self::default()
+            });
         };
         if !path.exists() {
             return Ok(Self {
                 snapshot_path: Some(path),
+                sync_persistence,
                 ..Self::default()
             });
         }
         let bytes = fs::read(&path).map_err(|error| ServerError::GameStore(error.to_string()))?;
-        let snapshot = DurableGameSnapshot::try_from_slice(&bytes).map_err(|error| {
-            ServerError::GameStore(format!("decode {}: {error}", path.display()))
-        })?;
-        if snapshot.schema_version != GAME_SNAPSHOT_SCHEMA_VERSION {
-            return Err(ServerError::GameStore(format!(
-                "unsupported game snapshot schema {}",
-                snapshot.schema_version
-            )));
-        }
+        let schema_version = bytes
+            .get(..2)
+            .and_then(|value| value.try_into().ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| {
+                ServerError::GameStore(format!("decode {}: missing schema", path.display()))
+            })?;
+        let snapshot = match schema_version {
+            GAME_SNAPSHOT_SCHEMA_VERSION => {
+                DurableGameSnapshot::try_from_slice(&bytes).map_err(|error| {
+                    ServerError::GameStore(format!("decode {}: {error}", path.display()))
+                })?
+            }
+            2 => DurableGameSnapshotV2::try_from_slice(&bytes)
+                .map_err(|error| {
+                    ServerError::GameStore(format!("decode {}: {error}", path.display()))
+                })?
+                .into_current(),
+            1 => DurableGameSnapshotV1::try_from_slice(&bytes)
+                .map_err(|error| {
+                    ServerError::GameStore(format!("decode {}: {error}", path.display()))
+                })?
+                .into_current(),
+            other => {
+                return Err(ServerError::GameStore(format!(
+                    "unsupported game snapshot schema {other}",
+                )));
+            }
+        };
         let mut tables = HashMap::with_capacity(snapshot.tables.len());
         for durable in snapshot.tables {
             let table = TableRecord::from_durable(durable).map_err(ServerError::GameStore)?;
@@ -419,6 +535,7 @@ impl GameStore {
             mock_jobs: HashMap::new(),
             nonce: snapshot.nonce,
             snapshot_path: Some(path),
+            sync_persistence,
         })
     }
 
@@ -427,35 +544,61 @@ impl GameStore {
         self.nonce
     }
 
+    fn snapshot_payload(&self) -> SnapshotPayload {
+        SnapshotPayload {
+            nonce: self.nonce,
+            tables: self.tables.values().cloned().collect(),
+            sync_persistence: self.sync_persistence,
+        }
+    }
+
     fn persist(&self) -> Result<(), String> {
         let Some(path) = &self.snapshot_path else {
             return Ok(());
         };
-        let mut tables = self
-            .tables
-            .values()
-            .map(TableRecord::to_durable)
-            .collect::<Result<Vec<_>, _>>()?;
-        tables.sort_by(|left, right| left.id.cmp(&right.id));
-        let bytes = borsh::to_vec(&DurableGameSnapshot {
-            schema_version: GAME_SNAPSHOT_SCHEMA_VERSION,
-            nonce: self.nonce,
-            tables,
-        })
-        .map_err(|error| format!("encode game snapshot: {error}"))?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| "game snapshot path has no parent".to_owned())?;
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let temporary = temporary_snapshot_path(path);
-        let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
+        let payload = self.snapshot_payload();
+        write_snapshot_payload(path, payload)
+    }
+}
+
+fn write_snapshot_payload(path: &StdPath, payload: SnapshotPayload) -> Result<(), String> {
+    let mut tables = payload
+        .tables
+        .iter()
+        .map(TableRecord::to_durable)
+        .collect::<Result<Vec<_>, _>>()?;
+    tables.sort_by(|left, right| left.id.cmp(&right.id));
+    let bytes = borsh::to_vec(&DurableGameSnapshot {
+        schema_version: GAME_SNAPSHOT_SCHEMA_VERSION,
+        nonce: payload.nonce,
+        tables,
+    })
+    .map_err(|error| format!("encode game snapshot: {error}"))?;
+    write_snapshot_bytes(path, &bytes, payload.sync_persistence)
+}
+
+fn write_snapshot_bytes(
+    path: &StdPath,
+    bytes: &[u8],
+    sync_persistence: bool,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "game snapshot path has no parent".to_owned())?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = temporary_snapshot_path(path);
+    let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    if sync_persistence {
         file.sync_all().map_err(|error| error.to_string())?;
-        fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+    }
+    fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+    if sync_persistence {
         File::open(parent)
             .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
     }
+    Ok(())
 }
 
 impl Default for GameStore {
@@ -466,24 +609,178 @@ impl Default for GameStore {
             mock_jobs: HashMap::new(),
             nonce: 0,
             snapshot_path: None,
+            sync_persistence: true,
         }
     }
 }
 
+/// Server gameplay storage is deliberately independent from the proof-mode
+/// store. The table map is only touched to look up an `Arc`; each table then
+/// has its own lock, so actions on unrelated tables can proceed concurrently.
+struct ServerGameStore {
+    tables: RwLock<HashMap<String, Arc<Mutex<TableRecord>>>>,
+    nonce: AtomicU64,
+    snapshot_path: Option<PathBuf>,
+    sync_persistence: bool,
+    snapshot_writer: Option<Arc<AsyncSnapshotWriter>>,
+}
+
+impl ServerGameStore {
+    fn from_game(game: GameStore, snapshot_writer: Option<Arc<AsyncSnapshotWriter>>) -> Self {
+        let tables = game
+            .tables
+            .into_iter()
+            .map(|(id, mut table)| {
+                migrate_legacy_server_table(&mut table);
+                (id, Arc::new(Mutex::new(table)))
+            })
+            .collect();
+        Self {
+            tables: RwLock::new(tables),
+            nonce: AtomicU64::new(game.nonce),
+            snapshot_path: game.snapshot_path,
+            sync_persistence: game.sync_persistence,
+            snapshot_writer,
+        }
+    }
+
+    fn next_nonce(&self) -> u64 {
+        self.nonce.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    }
+
+    fn table(&self, table_id: &str) -> Option<Arc<Mutex<TableRecord>>> {
+        self.tables.read().ok()?.get(table_id).cloned()
+    }
+
+    fn insert_table(&self, table: TableRecord) -> Result<(), ApiError> {
+        let id = table.id.clone();
+        let mut tables = self
+            .tables
+            .write()
+            .map_err(|_| ApiError::unavailable("server table map lock is poisoned"))?;
+        if tables.contains_key(&id) {
+            return Err(ApiError::conflict("Aleo table already exists"));
+        }
+        tables.insert(id, Arc::new(Mutex::new(table)));
+        Ok(())
+    }
+
+    fn snapshot_payload(&self) -> SnapshotPayload {
+        let tables = self
+            .tables
+            .read()
+            .map(|tables| {
+                tables
+                    .values()
+                    .filter_map(|table| table.lock().ok().map(|table| table.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        SnapshotPayload {
+            nonce: self.nonce.load(Ordering::Relaxed),
+            tables,
+            sync_persistence: self.sync_persistence,
+        }
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        // A process without durable game storage should keep the action path
+        // entirely in memory. In particular, do not clone every table just
+        // to discover that there is no destination to write it to.
+        if self.snapshot_writer.is_none() && self.snapshot_path.is_none() {
+            return Ok(());
+        }
+        let payload = self.snapshot_payload();
+        if let Some(writer) = &self.snapshot_writer {
+            writer.submit(payload);
+            return Ok(());
+        }
+        let Some(path) = &self.snapshot_path else {
+            return Ok(());
+        };
+        write_snapshot_payload(path, payload)
+    }
+
+    /// Queue only the table that changed. The snapshot writer merges this
+    /// update with its in-memory table set and performs the full atomic file
+    /// replacement off the request thread.
+    fn persist_table(&self, table_id: &str) -> Result<(), String> {
+        if self.snapshot_writer.is_none() && self.snapshot_path.is_none() {
+            return Ok(());
+        }
+        let table = self
+            .table(table_id)
+            .ok_or_else(|| format!("table {table_id} disappeared before persistence"))?
+            .lock()
+            .map_err(|_| "server table lock is poisoned".to_owned())?
+            .clone();
+        if let Some(writer) = &self.snapshot_writer {
+            writer.submit_table(
+                self.nonce.load(Ordering::Relaxed),
+                table,
+                self.sync_persistence,
+            );
+            return Ok(());
+        }
+        self.persist()
+    }
+
+    fn persist_table_snapshot(&self, table: TableRecord) -> Result<(), String> {
+        if self.snapshot_writer.is_none() && self.snapshot_path.is_none() {
+            return Ok(());
+        }
+        if let Some(writer) = &self.snapshot_writer {
+            writer.submit_table(
+                self.nonce.load(Ordering::Relaxed),
+                table,
+                self.sync_persistence,
+            );
+            return Ok(());
+        }
+        self.persist()
+    }
+}
+
+#[derive(Clone)]
 enum TablePhase {
     Betting(BettingTableState),
     Reveal(RevealTableState),
     Ready(ShowdownReadyTableState),
     Terminal(TerminalTableState),
+    Server(server_holdem::ServerHoldemState),
 }
 
+#[derive(Clone)]
 struct TableRecord {
     id: String,
     players: Vec<String>,
+    buy_in: u64,
     phase: TablePhase,
     deck: [u8; aleo_varuna::DECK_SIZE],
     last_job: Option<String>,
+    settlement: Option<SettlementRecord>,
+    turn_started_at: u64,
     chain: TableChainState,
+}
+
+#[derive(Debug, Clone, Serialize, BorshSerialize, BorshDeserialize)]
+struct SettlementRecord {
+    hand_id: u32,
+    winner_mask: u16,
+    gross_pot: u64,
+    payouts: [u64; MAX_SEATS],
+    status: SettlementStatus,
+    transaction_id: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, BorshSerialize, BorshDeserialize)]
+#[serde(rename_all = "snake_case")]
+enum SettlementStatus {
+    Pending,
+    Submitted,
+    Confirmed,
+    Failed,
 }
 
 #[derive(Clone, BorshSerialize, BorshDeserialize)]
@@ -510,7 +807,7 @@ struct AleoCallResponse {
     inputs: Vec<String>,
 }
 
-const GAME_SNAPSHOT_SCHEMA_VERSION: u16 = 1;
+const GAME_SNAPSHOT_SCHEMA_VERSION: u16 = 3;
 
 #[derive(BorshSerialize, BorshDeserialize)]
 struct DurableGameSnapshot {
@@ -519,8 +816,104 @@ struct DurableGameSnapshot {
     tables: Vec<DurableTableRecord>,
 }
 
+/// Snapshot layout used before buy-in commitments were persisted.
+#[derive(BorshDeserialize)]
+struct DurableGameSnapshotV2 {
+    schema_version: u16,
+    nonce: u64,
+    tables: Vec<DurableTableRecordV2>,
+}
+
+impl DurableGameSnapshotV2 {
+    fn into_current(self) -> DurableGameSnapshot {
+        debug_assert_eq!(self.schema_version, 2);
+        DurableGameSnapshot {
+            schema_version: GAME_SNAPSHOT_SCHEMA_VERSION,
+            nonce: self.nonce,
+            tables: self
+                .tables
+                .into_iter()
+                .map(|table| DurableTableRecord {
+                    id: table.id,
+                    players: table.players,
+                    phase_kind: table.phase_kind,
+                    phase_bytes: table.phase_bytes,
+                    deck: table.deck,
+                    last_job: table.last_job,
+                    settlement: table.settlement,
+                    turn_started_at: table.turn_started_at,
+                    chain: table.chain,
+                    buy_in: server_holdem::DEFAULT_BUY_IN,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Snapshot layout used before server settlement records and turn clocks were
+/// persisted. Keep this decoder so a live server can upgrade in place.
+#[derive(BorshDeserialize)]
+struct DurableGameSnapshotV1 {
+    schema_version: u16,
+    nonce: u64,
+    tables: Vec<DurableTableRecordV1>,
+}
+
+impl DurableGameSnapshotV1 {
+    fn into_current(self) -> DurableGameSnapshot {
+        debug_assert_eq!(self.schema_version, 1);
+        DurableGameSnapshot {
+            schema_version: GAME_SNAPSHOT_SCHEMA_VERSION,
+            nonce: self.nonce,
+            tables: self
+                .tables
+                .into_iter()
+                .map(|table| DurableTableRecord {
+                    id: table.id,
+                    players: table.players,
+                    phase_kind: table.phase_kind,
+                    phase_bytes: table.phase_bytes,
+                    deck: table.deck,
+                    last_job: table.last_job,
+                    settlement: None,
+                    turn_started_at: unix_seconds(),
+                    chain: table.chain,
+                    buy_in: server_holdem::DEFAULT_BUY_IN,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(BorshSerialize, BorshDeserialize)]
 struct DurableTableRecord {
+    id: String,
+    players: Vec<String>,
+    phase_kind: u8,
+    phase_bytes: Vec<u8>,
+    deck: [u8; aleo_varuna::DECK_SIZE],
+    last_job: Option<String>,
+    settlement: Option<SettlementRecord>,
+    turn_started_at: u64,
+    chain: TableChainState,
+    buy_in: u64,
+}
+
+#[derive(BorshDeserialize)]
+struct DurableTableRecordV2 {
+    id: String,
+    players: Vec<String>,
+    phase_kind: u8,
+    phase_bytes: Vec<u8>,
+    deck: [u8; aleo_varuna::DECK_SIZE],
+    last_job: Option<String>,
+    settlement: Option<SettlementRecord>,
+    turn_started_at: u64,
+    chain: TableChainState,
+}
+
+#[derive(BorshDeserialize)]
+struct DurableTableRecordV1 {
     id: String,
     players: Vec<String>,
     phase_kind: u8,
@@ -537,6 +930,11 @@ impl TableRecord {
             TablePhase::Reveal(state) => (1, state.encode_state_v1()),
             TablePhase::Ready(state) => (2, state.encode_state_v1()),
             TablePhase::Terminal(state) => (3, state.encode_state_v1()),
+            TablePhase::Server(state) => (
+                4,
+                borsh::to_vec(state)
+                    .map_err(|error| aleo_game::GameError::Invalid(error.to_string())),
+            ),
         };
         Ok(DurableTableRecord {
             id: self.id.clone(),
@@ -545,7 +943,10 @@ impl TableRecord {
             phase_bytes: phase_bytes.map_err(|error| error.to_string())?,
             deck: self.deck,
             last_job: self.last_job.clone(),
+            settlement: self.settlement.clone(),
+            turn_started_at: self.turn_started_at,
             chain: self.chain.clone(),
+            buy_in: self.buy_in,
         })
     }
 
@@ -568,16 +969,30 @@ impl TableRecord {
                 TerminalTableState::decode_state_v1(&value.phase_bytes)
                     .map_err(|error| error.to_string())?,
             ),
+            4 => TablePhase::Server(
+                server_holdem::ServerHoldemState::try_from_slice(&value.phase_bytes)
+                    .map_err(|error| error.to_string())?,
+            ),
             other => return Err(format!("unknown durable table phase {other}")),
         };
-        let logical = match &phase {
-            TablePhase::Betting(state) => state.logical_head(),
-            TablePhase::Reveal(state) => state.logical_head(),
-            TablePhase::Ready(state) => state.logical_head(),
-            TablePhase::Terminal(state) => state.logical_head(),
+        if let TablePhase::Server(state) = &phase {
+            state.validate_persisted()?;
+            if state.deck != value.deck {
+                return Err("durable server table deck differs from its game state".into());
+            }
         }
+        let logical = match &phase {
+            TablePhase::Betting(state) => Some(state.logical_head()),
+            TablePhase::Reveal(state) => Some(state.logical_head()),
+            TablePhase::Ready(state) => Some(state.logical_head()),
+            TablePhase::Terminal(state) => Some(state.logical_head()),
+            TablePhase::Server(_) => None,
+        }
+        .transpose()
         .map_err(|error| error.to_string())?;
-        if hex::encode(logical.table_id) != value.id {
+        if let Some(logical) = logical
+            && hex::encode(logical.table_id) != value.id
+        {
             return Err("durable table ID differs from its Aleo-native state".into());
         }
         if value.players.len()
@@ -586,6 +1001,7 @@ impl TableRecord {
                 TablePhase::Reveal(state) => state.global.seat_capacity,
                 TablePhase::Ready(state) => state.global.seat_capacity,
                 TablePhase::Terminal(state) => state.global.seat_capacity,
+                TablePhase::Server(_) => server_holdem::SEATS as u8,
             })
         {
             return Err("durable player list differs from Aleo seat capacity".into());
@@ -597,7 +1013,7 @@ impl TableRecord {
             TableChainState::Mock => {}
             TableChainState::Prepared { expected, call } => {
                 expected.validate().map_err(|error| error.to_string())?;
-                if expected.logical != logical
+                if logical.is_some_and(|logical| expected.logical != logical)
                     || call.program.is_empty()
                     || call.function.is_empty()
                     || call.inputs.is_empty()
@@ -610,7 +1026,9 @@ impl TableRecord {
                 transaction_id,
             } => {
                 expected.validate().map_err(|error| error.to_string())?;
-                if expected.logical != logical || transaction_id.is_empty() {
+                if logical.is_some_and(|logical| expected.logical != logical)
+                    || transaction_id.is_empty()
+                {
                     return Err("durable submitted table creation is not canonical".into());
                 }
             }
@@ -626,11 +1044,50 @@ impl TableRecord {
         Ok(Self {
             id: value.id,
             players: value.players,
+            buy_in: value.buy_in,
             phase,
             deck: value.deck,
             last_job: value.last_job,
+            settlement: value.settlement,
+            turn_started_at: value.turn_started_at,
             chain: value.chain,
         })
+    }
+}
+
+fn migrate_legacy_server_table(table: &mut TableRecord) {
+    let TablePhase::Betting(state) = &table.phase else {
+        return;
+    };
+    let seats = std::array::from_fn(|index| {
+        let seat = state.seats[index];
+        server_holdem::ServerSeat {
+            stack: seat.stack,
+            bet: seat.bet,
+            total_bet: seat.total_bet,
+            folded: seat.folded,
+            all_in: seat.all_in,
+        }
+    });
+    let pot = seats
+        .iter()
+        .map(|seat| seat.total_bet)
+        .fold(0u64, u64::saturating_add);
+    if let Ok(server) = server_holdem::ServerHoldemState::from_legacy(
+        table.deck,
+        state.global.hand_id,
+        state.global.call_seq,
+        state.global.street,
+        state.global.button,
+        state.global.current_turn,
+        state.global.current_bet,
+        state.global.min_raise,
+        pot,
+        state.global.acted_mask,
+        seats,
+    ) {
+        table.deck = server.deck;
+        table.phase = TablePhase::Server(server);
     }
 }
 
@@ -655,6 +1112,118 @@ struct StoredJob {
     error: Option<String>,
 }
 
+/// A snapshot writer for server gameplay. Request handlers only clone the
+/// small in-memory table records and replace the pending snapshot; encoding
+/// and the atomic rename happen on a dedicated thread. This keeps disk I/O
+/// and Borsh encoding out of the action latency path while always converging
+/// to the newest state when several actions arrive together.
+struct AsyncSnapshotWriter {
+    path: PathBuf,
+    state: Mutex<SnapshotWriterState>,
+    wake: Condvar,
+}
+
+struct SnapshotWriterState {
+    nonce: u64,
+    tables: HashMap<String, TableRecord>,
+    sync_persistence: bool,
+    dirty: bool,
+}
+
+struct SnapshotPayload {
+    nonce: u64,
+    tables: Vec<TableRecord>,
+    sync_persistence: bool,
+}
+
+impl AsyncSnapshotWriter {
+    fn start(path: PathBuf, initial: SnapshotPayload) -> Arc<Self> {
+        let writer = Arc::new(Self {
+            path,
+            state: Mutex::new(SnapshotWriterState {
+                nonce: initial.nonce,
+                tables: initial
+                    .tables
+                    .into_iter()
+                    .map(|table| (table.id.clone(), table))
+                    .collect(),
+                sync_persistence: initial.sync_persistence,
+                dirty: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let worker = Arc::clone(&writer);
+        thread::Builder::new()
+            .name("zgame-snapshot-writer".into())
+            .spawn(move || worker.run())
+            .expect("failed to start zgame snapshot writer");
+        writer
+    }
+
+    fn submit(&self, payload: SnapshotPayload) {
+        if let Ok(mut state) = self.state.lock() {
+            let sync_persistence = payload.sync_persistence;
+            state.nonce = payload.nonce;
+            state.tables = payload
+                .tables
+                .into_iter()
+                .map(|table| (table.id.clone(), table))
+                .collect();
+            state.sync_persistence = sync_persistence;
+            state.dirty = true;
+            self.wake.notify_one();
+        }
+    }
+
+    fn submit_table(&self, nonce: u64, table: TableRecord, sync_persistence: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.nonce = state.nonce.max(nonce);
+            state.tables.insert(table.id.clone(), table);
+            state.sync_persistence = sync_persistence;
+            state.dirty = true;
+            self.wake.notify_one();
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let payload = {
+                let mut state = match self.state.lock() {
+                    Ok(value) => value,
+                    Err(_) => return,
+                };
+                while !state.dirty {
+                    state = match self.wake.wait(state) {
+                        Ok(value) => value,
+                        Err(_) => return,
+                    };
+                }
+                // Coalesce bursts of actions from the same or nearby tables.
+                // The request already returned after the in-memory update, so
+                // a few milliseconds of batching materially reduces repeated
+                // full-snapshot encodes without weakening atomic replacement.
+                let (next, _) = match self
+                    .wake
+                    .wait_timeout(state, std::time::Duration::from_millis(5))
+                {
+                    Ok(value) => value,
+                    Err(_) => return,
+                };
+                state = next;
+                state.dirty = false;
+                SnapshotPayload {
+                    nonce: state.nonce,
+                    tables: state.tables.values().cloned().collect(),
+                    sync_persistence: state.sync_persistence,
+                }
+            };
+            if let Err(error) = write_snapshot_payload(&self.path, payload) {
+                tracing::error!(path = %self.path.display(), %error, "server snapshot write failed");
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     auth: Arc<WalletAuth>,
@@ -664,32 +1233,83 @@ pub struct AppState {
     minimum_confirmations: u32,
     betting_timeout_blocks: u32,
     reveal_timeout_blocks: u32,
+    server_turn_timeout_seconds: u64,
+    gameplay_mode: GameplayMode,
     table_operator: Option<String>,
     table_creation_execution: Option<ExecutionConfig>,
+    settlement_execution: Option<ExecutionConfig>,
+    settlement_program: String,
     game: Arc<Mutex<GameStore>>,
+    snapshot_writer: Option<Arc<AsyncSnapshotWriter>>,
+    server_game: Option<Arc<ServerGameStore>>,
     proving: Option<Arc<ProvingRuntime>>,
 }
 
 impl AppState {
     pub fn new(config: &ServerConfig) -> Result<Self, ServerError> {
+        let settlement_execution = config.settlement_execution.clone();
         let table_operator = config
             .proving
             .as_ref()
             .and_then(|proving| proving.execution.as_ref())
+            .cloned()
+            .or_else(|| settlement_execution.clone())
             .map(|execution| executor_address(config.network, &execution.private_key))
             .transpose()?;
         let table_creation_execution = config
             .proving
             .as_ref()
-            .and_then(|proving| proving.execution.clone());
+            .and_then(|proving| proving.execution.clone())
+            .or(settlement_execution.clone());
         let game_snapshot = config
             .proving
             .as_ref()
-            .map(|proving| proving.data_dir.join("game").join("game.borsh"));
-        let game = Arc::new(Mutex::new(GameStore::open(game_snapshot)?));
-        let proving = config
-            .proving
-            .as_ref()
+            .map(|proving| proving.data_dir.join("game").join("game.borsh"))
+            .or_else(|| {
+                std::env::var_os("ZGAME_ALEO_DATA_DIR")
+                    .map(PathBuf::from)
+                    .map(|data_dir| data_dir.join("game").join("game.borsh"))
+            });
+        // Server actions are latency-sensitive. Atomic rename still keeps the
+        // snapshot structurally valid, while skipping per-action fsync avoids
+        // turning every check/call into a disk barrier. Proof mode retains
+        // strict durability; production can opt back in with `1`/`true`.
+        let sync_persistence = config.gameplay_mode == GameplayMode::Proof
+            || std::env::var("ZGAME_ALEO_SYNC_PERSIST")
+                .map(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no"
+                    )
+                })
+                .unwrap_or(false);
+        let loaded_game = GameStore::open_with_sync(game_snapshot, sync_persistence)?;
+        let mut loaded_game = loaded_game;
+        if config.gameplay_mode == GameplayMode::Server {
+            for table in loaded_game.tables.values_mut() {
+                migrate_legacy_server_table(table);
+            }
+        }
+        let snapshot_writer = (config.gameplay_mode == GameplayMode::Server)
+            .then(|| loaded_game.snapshot_path.clone())
+            .flatten()
+            .map(|path| AsyncSnapshotWriter::start(path, loaded_game.snapshot_payload()));
+        let (game, server_game) = if config.gameplay_mode == GameplayMode::Server {
+            (
+                Arc::new(Mutex::new(GameStore::default())),
+                Some(Arc::new(ServerGameStore::from_game(
+                    loaded_game,
+                    snapshot_writer.clone(),
+                ))),
+            )
+        } else {
+            (Arc::new(Mutex::new(loaded_game)), None)
+        };
+        // Server gameplay deliberately does not start native proving workers.
+        // The executor is retained for table genesis and the final receipt.
+        let proving = (config.gameplay_mode == GameplayMode::Proof)
+            .then(|| config.proving.as_ref())
+            .flatten()
             .map(|proving| start_proving_runtime(proving, config.network, Arc::clone(&game)))
             .transpose()?
             .map(Arc::new);
@@ -705,17 +1325,33 @@ impl AppState {
             minimum_confirmations: config.minimum_confirmations,
             betting_timeout_blocks: config.betting_timeout_blocks,
             reveal_timeout_blocks: config.reveal_timeout_blocks,
+            server_turn_timeout_seconds: config.server_turn_timeout_seconds,
+            gameplay_mode: config.gameplay_mode,
             table_operator,
             table_creation_execution,
+            settlement_execution,
+            settlement_program: config.settlement_program.clone(),
             game,
+            snapshot_writer,
+            server_game,
             proving,
         })
+    }
+}
+
+fn persist_game(state: &AppState, game: &GameStore) -> Result<(), String> {
+    if let Some(writer) = &state.snapshot_writer {
+        writer.submit(game.snapshot_payload());
+        Ok(())
+    } else {
+        game.persist()
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProvingStatus {
     enabled: bool,
+    gameplay_mode: &'static str,
     workers: Vec<ProvingWorkerStatus>,
     submission: Option<SubmissionWorkerStatus>,
 }
@@ -754,6 +1390,7 @@ impl ProvingRuntime {
     fn status(&self) -> ProvingStatus {
         ProvingStatus {
             enabled: true,
+            gameplay_mode: "proof",
             workers: self
                 .workers
                 .read()
@@ -1008,6 +1645,9 @@ fn table_phase_head(phase: &TablePhase) -> Result<aleo_finality::LogicalHead, St
         TablePhase::Reveal(state) => state.logical_head(),
         TablePhase::Ready(state) => state.logical_head(),
         TablePhase::Terminal(state) => state.logical_head(),
+        TablePhase::Server(_) => Err(aleo_game::GameError::Invalid(
+            "server phase has no Aleo logical head".into(),
+        )),
     }
     .map_err(|error| error.to_string())
 }
@@ -1538,6 +2178,9 @@ fn enqueue_confirmed_followup(
         TablePhase::Terminal(state) => state.logical_head(),
         TablePhase::Betting(state) => state.logical_head(),
         TablePhase::Reveal(state) => state.logical_head(),
+        TablePhase::Server(_) => {
+            return Err("server gameplay has no Aleo logical head".into());
+        }
     }
     .map_err(|error| error.to_string())?;
     if current != pre_head {
@@ -1714,8 +2357,21 @@ pub fn router(config: &ServerConfig) -> Result<Router, ServerError> {
             post(preview_action),
         )
         .route(
+            "/api/aleo/tables/:table_id/actions/server",
+            post(server_action),
+        )
+        .route(
             "/api/aleo/tables/:table_id/actions/submit",
             post(submit_action),
+        )
+        .route(
+            "/api/aleo/tables/:table_id/actions/timeout",
+            post(timeout_action),
+        )
+        .route("/api/aleo/tables/:table_id/settlement", get(get_settlement))
+        .route(
+            "/api/aleo/tables/:table_id/settlement/retry",
+            post(retry_settlement),
         )
         .route("/api/aleo/jobs/:job_id", get(get_job))
         .with_state(AppState::new(config)?)
@@ -1819,6 +2475,10 @@ async fn proving_status(
         Some(runtime) => runtime.status(),
         None => ProvingStatus {
             enabled: false,
+            gameplay_mode: match state.gameplay_mode {
+                GameplayMode::Server => "server",
+                GameplayMode::Proof => "proof",
+            },
             workers: Vec::new(),
             submission: None,
         },
@@ -1829,6 +2489,10 @@ async fn proving_status(
 struct CreateTableRequest {
     #[serde(default)]
     players: Vec<String>,
+    /// Uniform starting stack for each seat.  A future custody adapter may
+    /// replace this with per-player funding records; the game engine itself
+    /// only consumes the validated amount.
+    buy_in: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1875,6 +2539,13 @@ struct TableResponse {
     last_job: Option<String>,
     chain_status: &'static str,
     creation_call: Option<AleoCallResponse>,
+    settlement: Option<SettlementRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct SettlementResponse {
+    table_id: String,
+    settlement: Option<SettlementRecord>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1895,6 +2566,8 @@ struct ActionPreviewResponse {
 
 #[derive(Debug, Serialize)]
 struct SubmitActionResponse {
+    /// Kept for API compatibility. In server gameplay this is an opaque local
+    /// action receipt, never a coordinator or Varuna proof job identifier.
     job_id: String,
     status: String,
     table: TableResponse,
@@ -1936,19 +2609,26 @@ async fn create_table(
             "players must be unique and include the authenticated creator",
         ));
     }
-    let mut game = state
-        .game
-        .lock()
-        .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
-    let nonce = game.next_nonce();
+    let buy_in = request.buy_in.unwrap_or(server_holdem::DEFAULT_BUY_IN);
+    server_holdem::validate_buy_in(buy_in).map_err(ApiError::bad_request)?;
+    let nonce = if let Some(server) = &state.server_game {
+        server.next_nonce()
+    } else {
+        state
+            .game
+            .lock()
+            .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?
+            .next_nonce()
+    };
     let deck = shuffled_deck();
-    let betting = local_initial_table_with_deck_and_timeouts(
+    let betting = local_initial_table_with_deck_and_timeouts_and_buy_in(
         state.network,
         &players,
         nonce,
         deck,
         state.betting_timeout_blocks,
         state.reveal_timeout_blocks,
+        buy_in,
     )?;
     let id = field_hex(betting.global.table_id)?;
     let chain = if state.network == AleoNetwork::Mock {
@@ -1958,17 +2638,37 @@ async fn create_table(
         let (expected, call) = table_creation_call(&betting, operator, nonce)?;
         TableChainState::Prepared { expected, call }
     };
+    let phase = if state.gameplay_mode == GameplayMode::Server {
+        TablePhase::Server(
+            server_holdem::ServerHoldemState::new(deck, [buy_in; server_holdem::SEATS], 1, 0)
+                .map_err(ApiError::internal)?,
+        )
+    } else {
+        TablePhase::Betting(betting)
+    };
     let record = TableRecord {
         id: id.clone(),
         players,
-        phase: TablePhase::Betting(betting),
+        buy_in,
+        phase,
         deck,
         last_job: None,
+        settlement: None,
+        turn_started_at: unix_seconds(),
         chain,
     };
     let response = table_response(&record)?;
-    game.tables.insert(id, record);
-    game.persist().map_err(ApiError::internal)?;
+    if let Some(server) = &state.server_game {
+        server.insert_table(record)?;
+        server.persist_table(&id).map_err(ApiError::internal)?;
+    } else {
+        let mut game = state
+            .game
+            .lock()
+            .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
+        game.tables.insert(id, record);
+        persist_game(&state, &game).map_err(ApiError::internal)?;
+    }
     Ok(Json(response))
 }
 
@@ -1979,6 +2679,15 @@ async fn get_table(
 ) -> Result<Json<TableResponse>, ApiError> {
     authorize_headers(&state, &headers)?;
     let table_id = canonical_table_id(&table_id)?;
+    if let Some(server) = &state.server_game {
+        let table = server
+            .table(&table_id)
+            .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+        let table = table
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        return Ok(Json(table_response(&table)?));
+    }
     let game = state
         .game
         .lock()
@@ -1999,6 +2708,48 @@ async fn submit_table_creation(
     let claims = authorize_headers(&state, &headers)?;
     let table_id = canonical_table_id(&table_id)?;
     validate_transaction_id(state.network, &request.transaction_id)?;
+    if let Some(server) = &state.server_game {
+        let table_ref = server
+            .table(&table_id)
+            .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+        let response = {
+            let mut table = table_ref
+                .lock()
+                .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+            if !table.players.contains(&claims.address) {
+                return Err(ApiError::conflict(
+                    "only a player at this table may report its creation transaction",
+                ));
+            }
+            match &table.chain {
+                TableChainState::Prepared { expected, .. } => {
+                    table.chain = TableChainState::Submitted {
+                        expected: *expected,
+                        transaction_id: request.transaction_id,
+                    };
+                }
+                TableChainState::Submitted { transaction_id, .. }
+                    if transaction_id == &request.transaction_id => {}
+                TableChainState::Confirmed { transaction_id, .. }
+                    if transaction_id == &request.transaction_id => {}
+                TableChainState::Mock => {
+                    return Err(ApiError::conflict(
+                        "mock tables do not accept Aleo creation transactions",
+                    ));
+                }
+                _ => {
+                    return Err(ApiError::conflict(
+                        "table already has a different creation transaction",
+                    ));
+                }
+            }
+            table_creation_response(&table)?
+        };
+        server
+            .persist_table(&table_id)
+            .map_err(ApiError::internal)?;
+        return Ok(Json(response));
+    }
     let mut game = state
         .game
         .lock()
@@ -2035,7 +2786,7 @@ async fn submit_table_creation(
         }
     }
     let response = table_creation_response(table)?;
-    game.persist().map_err(ApiError::internal)?;
+    persist_game(&state, &game).map_err(ApiError::internal)?;
     Ok(Json(response))
 }
 
@@ -2053,7 +2804,32 @@ async fn submit_table_creation_by_executor(
     let execution = state.table_creation_execution.clone().ok_or_else(|| {
         ApiError::unavailable("the Aleo executor is not configured for table genesis")
     })?;
-    let (expected, call) = {
+    let (expected, call) = if let Some(server) = &state.server_game {
+        let table_ref = server
+            .table(&table_id)
+            .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+        let table = table_ref
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        if !table.players.contains(&claims.address) {
+            return Err(ApiError::conflict(
+                "only a player at this table may create its genesis transaction",
+            ));
+        }
+        match &table.chain {
+            TableChainState::Prepared { expected, call } => (*expected, call.clone()),
+            TableChainState::Submitted { .. } | TableChainState::Confirmed { .. } => {
+                return Err(ApiError::conflict(
+                    "table creation has already been submitted",
+                ));
+            }
+            TableChainState::Mock => {
+                return Err(ApiError::conflict(
+                    "mock tables do not use the Aleo executor",
+                ));
+            }
+        }
+    } else {
         let game = state
             .game
             .lock()
@@ -2088,6 +2864,42 @@ async fn submit_table_creation_by_executor(
     .await
     .map_err(|error| ApiError::unavailable(format!("table genesis task failed: {error}")))??;
 
+    if let Some(server) = &state.server_game {
+        let table_ref = server
+            .table(&table_id)
+            .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+        let response = {
+            let mut table = table_ref
+                .lock()
+                .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+            match &table.chain {
+                TableChainState::Prepared {
+                    expected: current, ..
+                } if current == &expected => {
+                    table.chain = TableChainState::Submitted {
+                        expected,
+                        transaction_id,
+                    };
+                }
+                TableChainState::Submitted { .. } | TableChainState::Confirmed { .. } => {
+                    return Err(ApiError::conflict(
+                        "table creation was submitted concurrently; refresh its status",
+                    ));
+                }
+                _ => {
+                    return Err(ApiError::conflict(
+                        "table creation changed while being signed",
+                    ));
+                }
+            }
+            table_creation_response(&table)?
+        };
+        server
+            .persist_table(&table_id)
+            .map_err(ApiError::internal)?;
+        return Ok(Json(response));
+    }
+
     let mut game = state
         .game
         .lock()
@@ -2117,7 +2929,7 @@ async fn submit_table_creation_by_executor(
         }
     }
     let response = table_creation_response(table)?;
-    game.persist().map_err(ApiError::internal)?;
+    persist_game(&state, &game).map_err(ApiError::internal)?;
     Ok(Json(response))
 }
 
@@ -2167,6 +2979,9 @@ async fn get_table_creation(
 ) -> Result<Json<TableCreationResponse>, ApiError> {
     authorize_headers(&state, &headers)?;
     let table_id = canonical_table_id(&table_id)?;
+    if let Some(server) = state.server_game.clone() {
+        return get_table_creation_per_table(&state, server, table_id).await;
+    }
     let pending = {
         let game = state
             .game
@@ -2202,17 +3017,19 @@ async fn get_table_creation(
                     "finalized table creation differs from the prepared Aleo head",
                 ));
             }
-            let runtime = state.proving.as_ref().ok_or_else(|| {
-                ApiError::unavailable(
-                    "authenticated deployment worker is required before confirming a Testnet table",
-                )
-            })?;
-            runtime
-                .coordinator
-                .lock()
-                .map_err(|_| ApiError::unavailable("coordinator lock is poisoned"))?
-                .register_table(expected_head)
-                .map_err(|error| ApiError::conflict(error.to_string()))?;
+            if state.gameplay_mode == GameplayMode::Proof {
+                let runtime = state.proving.as_ref().ok_or_else(|| {
+                    ApiError::unavailable(
+                        "authenticated deployment worker is required before confirming a Testnet table",
+                    )
+                })?;
+                runtime
+                    .coordinator
+                    .lock()
+                    .map_err(|_| ApiError::unavailable("coordinator lock is poisoned"))?
+                    .register_table(expected_head)
+                    .map_err(|error| ApiError::conflict(error.to_string()))?;
+            }
             let mut game = state
                 .game
                 .lock()
@@ -2230,7 +3047,7 @@ async fn get_table_creation(
                     block_height: observation.block_height,
                 };
             }
-            game.persist().map_err(ApiError::internal)?;
+            persist_game(&state, &game).map_err(ApiError::internal)?;
         }
     }
     let game = state
@@ -2244,6 +3061,70 @@ async fn get_table_creation(
     Ok(Json(table_creation_response(table)?))
 }
 
+async fn get_table_creation_per_table(
+    state: &AppState,
+    server: Arc<ServerGameStore>,
+    table_id: String,
+) -> Result<Json<TableCreationResponse>, ApiError> {
+    let table_ref = server
+        .table(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    let pending = {
+        let table = table_ref
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        match &table.chain {
+            TableChainState::Submitted {
+                expected,
+                transaction_id,
+            } => Some((*expected, transaction_id.clone())),
+            _ => None,
+        }
+    };
+    if let Some((expected, transaction_id)) = pending {
+        let observation =
+            observe_table_creation(state, &transaction_id, expected.logical.table_id).await?;
+        if let Some(observation) = observation {
+            if observation.execution_status != AleoExecutionStatus::Accepted {
+                return Err(ApiError::conflict(format!(
+                    "table creation transaction finalized as {:?}",
+                    observation.execution_status
+                )));
+            }
+            let expected_head = expected
+                .finalized_at(observation.block_height)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            if observation.table_head != Some(expected_head) {
+                return Err(ApiError::conflict(
+                    "finalized table creation differs from the prepared Aleo head",
+                ));
+            }
+            {
+                let mut table = table_ref
+                    .lock()
+                    .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+                if matches!(
+                    &table.chain,
+                    TableChainState::Submitted { transaction_id: current, .. }
+                        if current == &transaction_id
+                ) {
+                    table.chain = TableChainState::Confirmed {
+                        transaction_id,
+                        block_height: observation.block_height,
+                    };
+                }
+            }
+            server
+                .persist_table(&table_id)
+                .map_err(ApiError::internal)?;
+        }
+    }
+    let table = table_ref
+        .lock()
+        .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+    Ok(Json(table_creation_response(&table)?))
+}
+
 async fn preview_action(
     State(state): State<AppState>,
     Path(table_id): Path<String>,
@@ -2251,6 +3132,11 @@ async fn preview_action(
     Json(request): Json<ActionRequest>,
 ) -> Result<Json<ActionPreviewResponse>, ApiError> {
     let claims = authorize_headers(&state, &headers)?;
+    if state.gameplay_mode == GameplayMode::Server {
+        return Err(ApiError::conflict(
+            "server gameplay does not create action previews or proofs",
+        ));
+    }
     let table_id = canonical_table_id(&table_id)?;
     let action = parse_action(&request)?;
     let mut game = state
@@ -2277,6 +3163,11 @@ async fn preview_action(
             TablePhase::Reveal(_) | TablePhase::Ready(_) | TablePhase::Terminal(_) => {
                 return Err(ApiError::conflict(
                     "table is waiting for its permissionless reveal transition",
+                ));
+            }
+            TablePhase::Server(_) => {
+                return Err(ApiError::conflict(
+                    "server gameplay does not create action previews",
                 ));
             }
         };
@@ -2334,6 +3225,107 @@ async fn preview_action(
     }))
 }
 
+/// Fast path for the configured server gameplay mode. Authentication still
+/// identifies the wallet, but intermediate poker actions are not wallet
+/// signatures and are not admitted to the Aleo proof coordinator.
+async fn server_action(
+    State(state): State<AppState>,
+    Path(table_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ActionRequest>,
+) -> Result<Json<SubmitActionResponse>, ApiError> {
+    let claims = authorize_headers(&state, &headers)?;
+    if state.gameplay_mode != GameplayMode::Server {
+        return Err(ApiError::conflict(
+            "server action endpoint is available only in server gameplay mode",
+        ));
+    }
+    let table_id = canonical_table_id(&table_id)?;
+    let action = parse_server_action(&request)?;
+    if let Some(server) = state.server_game.clone() {
+        return server_action_per_table(&state, server, table_id, claims, request, action).await;
+    }
+    let mut game = state
+        .game
+        .lock()
+        .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
+    let nonce = game.next_nonce();
+    let (job_id, relation, settlement_to_submit, response) = {
+        let table = game
+            .tables
+            .get_mut(&table_id)
+            .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+        apply_server_action_to_table(
+            table,
+            &table_id,
+            &claims.address,
+            action,
+            &request,
+            nonce,
+            unix_seconds(),
+        )?
+    };
+    game.mock_jobs.insert(
+        job_id.clone(),
+        StoredJob {
+            relation,
+            status: "finalized".into(),
+            error: None,
+        },
+    );
+    persist_game(&state, &game).map_err(ApiError::internal)?;
+    drop(game);
+    if let Some(settlement) = settlement_to_submit {
+        schedule_settlement_submission(&state, table_id, settlement);
+    }
+    Ok(Json(SubmitActionResponse {
+        job_id,
+        status: "finalized".into(),
+        table: response,
+    }))
+}
+
+async fn server_action_per_table(
+    state: &AppState,
+    server: Arc<ServerGameStore>,
+    table_id: String,
+    claims: SessionClaims,
+    request: ActionRequest,
+    action: server_holdem::ServerAction,
+) -> Result<Json<SubmitActionResponse>, ApiError> {
+    let nonce = server.next_nonce();
+    let table_ref = server
+        .table(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    let (job_id, _relation, settlement_to_submit, response, snapshot) = {
+        let mut table = table_ref
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        let result = apply_server_action_to_table(
+            &mut table,
+            &table_id,
+            &claims.address,
+            action,
+            &request,
+            nonce,
+            unix_seconds(),
+        )?;
+        let snapshot = table.clone();
+        (result.0, result.1, result.2, result.3, snapshot)
+    };
+    server
+        .persist_table_snapshot(snapshot)
+        .map_err(ApiError::internal)?;
+    if let Some(settlement) = settlement_to_submit {
+        schedule_server_settlement_submission(&state, server, table_id, settlement);
+    }
+    Ok(Json(SubmitActionResponse {
+        job_id,
+        status: "finalized".into(),
+        table: response,
+    }))
+}
+
 async fn submit_action(
     State(state): State<AppState>,
     Path(table_id): Path<String>,
@@ -2341,6 +3333,11 @@ async fn submit_action(
     Json(request): Json<SubmitActionRequest>,
 ) -> Result<Json<SubmitActionResponse>, ApiError> {
     let claims = authorize_headers(&state, &headers)?;
+    if state.gameplay_mode == GameplayMode::Server {
+        return Err(ApiError::conflict(
+            "server gameplay uses /actions/server and never creates action proofs",
+        ));
+    }
     let table_id = canonical_table_id(&table_id)?;
     let mut game = state
         .game
@@ -2373,6 +3370,11 @@ async fn submit_action(
                 "table has already left the betting phase",
             ));
         }
+        TablePhase::Server(_) => {
+            return Err(ApiError::conflict(
+                "server gameplay does not accept signed Aleo actions",
+            ));
+        }
     };
     if current_head != prepared_pre_head(&preview.prepared) {
         return Err(ApiError::conflict(
@@ -2380,14 +3382,16 @@ async fn submit_action(
         ));
     }
     let address_field = player_address_field(state.network, &claims.address)?;
+    let signature =
+        canonical_wallet_signature(state.network, &request.signature).map_err(ApiError::from)?;
     let authorization = ActorAuthorization {
         address: claims.address.clone(),
         address_field: field_digest(address_field)?,
-        signature: request.signature.clone(),
+        signature: signature.clone(),
     };
     match state.network {
         AleoNetwork::Mock => {
-            if request.signature != mock_action_signature(&claims.address, &preview.message) {
+            if signature != mock_action_signature(&claims.address, &preview.message) {
                 return Err(ApiError::bad_request(
                     "mock wallet action signature does not match the preview bytes",
                 ));
@@ -2410,10 +3414,10 @@ async fn submit_action(
         b"zgame-aleo/proof-job-v1",
         table_id.as_bytes(),
         request.preview_id.as_bytes(),
-        request.signature.as_bytes(),
+        signature.as_bytes(),
     ]);
     let job_id = hex::encode(job_digest);
-    if state.network != AleoNetwork::Mock {
+    if state.gameplay_mode == GameplayMode::Proof && state.network != AleoNetwork::Mock {
         let runtime = state.proving.as_ref().ok_or_else(|| {
             ApiError::unavailable("authenticated Testnet deployment worker is not configured")
         })?;
@@ -2488,15 +3492,30 @@ async fn submit_action(
         }
         .map_err(|error| ApiError::conflict(error.to_string()))?;
     }
-    table.phase = post_action_phase(&state, &preview.prepared, table.deck)?;
+    let server_transition = if state.gameplay_mode == GameplayMode::Server {
+        Some(post_server_action(&state, &preview.prepared, table.deck)?)
+    } else {
+        None
+    };
+    table.phase = match server_transition {
+        Some(transition) => {
+            if transition.settlement.is_some() {
+                table.settlement = transition.settlement;
+            }
+            table.turn_started_at = unix_seconds();
+            transition.phase
+        }
+        None => post_action_phase(&state, &preview.prepared, table.deck)?,
+    };
     table.last_job = Some(job_id.clone());
-    if state.network != AleoNetwork::Mock
+    if state.gameplay_mode == GameplayMode::Proof
+        && state.network != AleoNetwork::Mock
         && let Some(followup_job) = enqueue_bounded_followup(&state, table, followup_nonce)?
     {
         table.last_job = Some(followup_job);
     }
     let response = table_response(table)?;
-    if state.network == AleoNetwork::Mock {
+    if state.gameplay_mode == GameplayMode::Server || state.network == AleoNetwork::Mock {
         game.mock_jobs.insert(
             job_id.clone(),
             StoredJob {
@@ -2506,10 +3525,11 @@ async fn submit_action(
             },
         );
     }
-    game.persist().map_err(ApiError::internal)?;
+    persist_game(&state, &game).map_err(ApiError::internal)?;
     Ok(Json(SubmitActionResponse {
         job_id,
-        status: if state.network == AleoNetwork::Mock {
+        status: if state.gameplay_mode == GameplayMode::Server || state.network == AleoNetwork::Mock
+        {
             "finalized".into()
         } else {
             "accepted".into()
@@ -2524,6 +3544,11 @@ async fn get_job(
     headers: HeaderMap,
 ) -> Result<Json<JobResponse>, ApiError> {
     authorize_headers(&state, &headers)?;
+    if state.gameplay_mode == GameplayMode::Server {
+        return Err(ApiError::not_found(
+            "server gameplay actions are local receipts, not proof jobs",
+        ));
+    }
     if state.network == AleoNetwork::Mock {
         let game = state
             .game
@@ -2581,6 +3606,349 @@ async fn get_job(
     }))
 }
 
+/// Returns the last completed hand settlement recorded by server gameplay.
+/// In proof mode this endpoint deliberately does not fabricate an off-chain
+/// settlement: the Aleo coordinator remains the source of finality.
+async fn get_settlement(
+    State(state): State<AppState>,
+    Path(table_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<SettlementResponse>, ApiError> {
+    let claims = authorize_headers(&state, &headers)?;
+    let table_id = canonical_table_id(&table_id)?;
+    if let Some(server) = &state.server_game {
+        let table = server
+            .table(&table_id)
+            .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+        let table = table
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        if !table.players.contains(&claims.address) {
+            return Err(ApiError::conflict(
+                "only a player at this table may inspect its settlement",
+            ));
+        }
+        return Ok(Json(SettlementResponse {
+            table_id,
+            settlement: table.settlement.clone(),
+        }));
+    }
+    let game = state
+        .game
+        .lock()
+        .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
+    let table = game
+        .tables
+        .get(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    if !table.players.contains(&claims.address) {
+        return Err(ApiError::conflict(
+            "only a player at this table may inspect its settlement",
+        ));
+    }
+    Ok(Json(SettlementResponse {
+        table_id,
+        settlement: table.settlement.clone(),
+    }))
+}
+
+/// Retry a settlement that has not recorded an Aleo transaction yet.
+///
+/// A submitted receipt is deliberately never regenerated here: once a
+/// transaction ID is durable, broadcasting another execution could charge a
+/// second fee even if the first transaction is merely waiting for inclusion.
+async fn retry_settlement(
+    State(state): State<AppState>,
+    Path(table_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<SettlementResponse>, ApiError> {
+    let claims = authorize_headers(&state, &headers)?;
+    if state.gameplay_mode != GameplayMode::Server {
+        return Err(ApiError::conflict(
+            "settlement retry is available only in server gameplay mode",
+        ));
+    }
+    let table_id = canonical_table_id(&table_id)?;
+    if state.settlement_execution.is_none() {
+        return Err(ApiError::unavailable(
+            "the Aleo settlement executor is not configured",
+        ));
+    }
+    if let Some(server) = state.server_game.clone() {
+        return retry_settlement_per_table(&state, server, table_id, claims).await;
+    }
+    let mut game = state
+        .game
+        .lock()
+        .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
+    let table = game
+        .tables
+        .get_mut(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    if !table.players.contains(&claims.address) {
+        return Err(ApiError::conflict(
+            "only a player at this table may retry its settlement",
+        ));
+    }
+    let settlement = table
+        .settlement
+        .as_mut()
+        .ok_or_else(|| ApiError::not_found("the table has no settlement to retry"))?;
+    if settlement.transaction_id.is_some()
+        || matches!(
+            settlement.status,
+            SettlementStatus::Submitted | SettlementStatus::Confirmed
+        )
+    {
+        return Err(ApiError::conflict(
+            "settlement already has a submitted Aleo transaction",
+        ));
+    }
+    if matches!(settlement.status, SettlementStatus::Pending) {
+        return Err(ApiError::conflict(
+            "settlement submission is already in progress",
+        ));
+    }
+    settlement.status = SettlementStatus::Pending;
+    settlement.error = None;
+    let settlement_to_submit = settlement.clone();
+    let response = SettlementResponse {
+        table_id: table_id.clone(),
+        settlement: Some(settlement.clone()),
+    };
+    persist_game(&state, &game).map_err(ApiError::internal)?;
+    drop(game);
+    schedule_settlement_submission(&state, table_id, settlement_to_submit);
+    Ok(Json(response))
+}
+
+async fn retry_settlement_per_table(
+    state: &AppState,
+    server: Arc<ServerGameStore>,
+    table_id: String,
+    claims: SessionClaims,
+) -> Result<Json<SettlementResponse>, ApiError> {
+    let table_ref = server
+        .table(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    let settlement = {
+        let mut table = table_ref
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        if !table.players.contains(&claims.address) {
+            return Err(ApiError::conflict(
+                "only a player at this table may retry its settlement",
+            ));
+        }
+        let settlement = table
+            .settlement
+            .as_mut()
+            .ok_or_else(|| ApiError::not_found("the table has no settlement to retry"))?;
+        if settlement.transaction_id.is_some()
+            || matches!(
+                settlement.status,
+                SettlementStatus::Submitted | SettlementStatus::Confirmed
+            )
+        {
+            return Err(ApiError::conflict(
+                "settlement already has a submitted Aleo transaction",
+            ));
+        }
+        if matches!(settlement.status, SettlementStatus::Pending) {
+            return Err(ApiError::conflict(
+                "settlement submission is already in progress",
+            ));
+        }
+        settlement.status = SettlementStatus::Pending;
+        settlement.error = None;
+        settlement.clone()
+    };
+    server
+        .persist_table(&table_id)
+        .map_err(ApiError::internal)?;
+    let response = SettlementResponse {
+        table_id: table_id.clone(),
+        settlement: Some(settlement.clone()),
+    };
+    schedule_server_settlement_submission(state, server, table_id, settlement);
+    Ok(Json(response))
+}
+
+/// Advances a stalled off-chain table by folding the player whose turn has
+/// exceeded the configured server timeout. It never creates a proof, calls
+/// the coordinator, or touches Aleo RPC.
+async fn timeout_action(
+    State(state): State<AppState>,
+    Path(table_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<SubmitActionResponse>, ApiError> {
+    let claims = authorize_headers(&state, &headers)?;
+    if state.gameplay_mode != GameplayMode::Server {
+        return Err(ApiError::conflict(
+            "automatic timeout is available only in server gameplay mode",
+        ));
+    }
+    let table_id = canonical_table_id(&table_id)?;
+    if let Some(server) = state.server_game.clone() {
+        return server_timeout_action(&state, server, table_id, claims).await;
+    }
+    let now = unix_seconds();
+    let mut game = state
+        .game
+        .lock()
+        .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
+    let nonce = game.next_nonce();
+    let table = game
+        .tables
+        .get_mut(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    if !table.players.contains(&claims.address) {
+        return Err(ApiError::conflict(
+            "only a player at this table may advance its timeout",
+        ));
+    }
+    if !matches!(
+        &table.chain,
+        TableChainState::Mock | TableChainState::Confirmed { .. }
+    ) {
+        return Err(ApiError::conflict(
+            "Aleo table creation has not finalized yet",
+        ));
+    }
+    if now
+        < table
+            .turn_started_at
+            .saturating_add(state.server_turn_timeout_seconds)
+    {
+        return Err(ApiError::conflict(
+            "the current player is still within the turn timeout",
+        ));
+    }
+    let current_turn = match &table.phase {
+        TablePhase::Server(value) => value.current_turn,
+        _ => {
+            return Err(ApiError::conflict(
+                "table is not waiting for a server-side betting action",
+            ));
+        }
+    };
+    let timeout_actor = table
+        .players
+        .get(usize::from(current_turn))
+        .cloned()
+        .ok_or_else(|| ApiError::internal("current turn escapes the table seats"))?;
+    let request = ActionRequest {
+        kind: "fold".into(),
+        amount: None,
+    };
+    let (job_id, relation, settlement_to_submit, response) = apply_server_action_to_table(
+        table,
+        &table_id,
+        &timeout_actor,
+        server_holdem::ServerAction::Fold,
+        &request,
+        nonce,
+        now,
+    )?;
+    game.mock_jobs.insert(
+        job_id.clone(),
+        StoredJob {
+            relation,
+            status: "finalized".into(),
+            error: None,
+        },
+    );
+    persist_game(&state, &game).map_err(ApiError::internal)?;
+    drop(game);
+    if let Some(settlement) = settlement_to_submit {
+        schedule_settlement_submission(&state, table_id, settlement);
+    }
+    Ok(Json(SubmitActionResponse {
+        job_id,
+        status: "finalized".into(),
+        table: response,
+    }))
+}
+
+async fn server_timeout_action(
+    state: &AppState,
+    server: Arc<ServerGameStore>,
+    table_id: String,
+    claims: SessionClaims,
+) -> Result<Json<SubmitActionResponse>, ApiError> {
+    let now = unix_seconds();
+    let nonce = server.next_nonce();
+    let table_ref = server
+        .table(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    let (job_id, _relation, settlement_to_submit, response, snapshot) = {
+        let mut table = table_ref
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        if !table.players.contains(&claims.address) {
+            return Err(ApiError::conflict(
+                "only a player at this table may advance its timeout",
+            ));
+        }
+        if !matches!(
+            &table.chain,
+            TableChainState::Mock | TableChainState::Confirmed { .. }
+        ) {
+            return Err(ApiError::conflict(
+                "Aleo table creation has not finalized yet",
+            ));
+        }
+        if now
+            < table
+                .turn_started_at
+                .saturating_add(state.server_turn_timeout_seconds)
+        {
+            return Err(ApiError::conflict(
+                "the current player is still within the turn timeout",
+            ));
+        }
+        let current_turn = match &table.phase {
+            TablePhase::Server(value) => value.current_turn,
+            _ => {
+                return Err(ApiError::conflict(
+                    "table is not waiting for a server-side betting action",
+                ));
+            }
+        };
+        let timeout_actor = table
+            .players
+            .get(usize::from(current_turn))
+            .cloned()
+            .ok_or_else(|| ApiError::internal("current turn escapes the table seats"))?;
+        let request = ActionRequest {
+            kind: "fold".into(),
+            amount: None,
+        };
+        let result = apply_server_action_to_table(
+            &mut table,
+            &table_id,
+            &timeout_actor,
+            server_holdem::ServerAction::Fold,
+            &request,
+            nonce,
+            now,
+        )?;
+        let snapshot = table.clone();
+        (result.0, result.1, result.2, result.3, snapshot)
+    };
+    server
+        .persist_table_snapshot(snapshot)
+        .map_err(ApiError::internal)?;
+    if let Some(settlement) = settlement_to_submit {
+        schedule_server_settlement_submission(state, server, table_id, settlement);
+    }
+    Ok(Json(SubmitActionResponse {
+        job_id,
+        status: "finalized".into(),
+        table: response,
+    }))
+}
+
 fn parse_action(request: &ActionRequest) -> Result<BettingAction, ApiError> {
     match request.kind.as_str() {
         "check" => Ok(BettingAction::Check),
@@ -2600,6 +3968,115 @@ fn parse_action(request: &ActionRequest) -> Result<BettingAction, ApiError> {
             "action must be check, call, fold, bet, or raise",
         )),
     }
+}
+
+fn parse_server_action(request: &ActionRequest) -> Result<server_holdem::ServerAction, ApiError> {
+    match request.kind.trim().to_ascii_lowercase().as_str() {
+        "check" => Ok(server_holdem::ServerAction::Check),
+        "call" => Ok(server_holdem::ServerAction::Call),
+        "fold" => Ok(server_holdem::ServerAction::Fold),
+        "bet" => Ok(server_holdem::ServerAction::Bet {
+            amount: request
+                .amount
+                .ok_or_else(|| ApiError::bad_request("bet requires amount"))?,
+        }),
+        "raise" => Ok(server_holdem::ServerAction::Raise {
+            target_total_bet: request
+                .amount
+                .ok_or_else(|| ApiError::bad_request("raise requires amount"))?,
+        }),
+        other => Err(ApiError::bad_request(format!("unsupported action {other}"))),
+    }
+}
+
+fn server_action_relation(action: server_holdem::ServerAction) -> RelationKind {
+    match action {
+        server_holdem::ServerAction::Check => RelationKind::CheckContinue,
+        server_holdem::ServerAction::Call => RelationKind::CallContinue,
+        server_holdem::ServerAction::Fold => RelationKind::FoldContinue,
+        server_holdem::ServerAction::Bet { .. } => RelationKind::BetContinue,
+        server_holdem::ServerAction::Raise { .. } => RelationKind::RaiseContinue,
+    }
+}
+
+fn server_settlement_record(value: &server_holdem::ServerSettlement) -> SettlementRecord {
+    let mut payouts = [0u64; MAX_SEATS];
+    payouts[..server_holdem::SEATS].copy_from_slice(&value.payouts);
+    SettlementRecord {
+        hand_id: value.hand_id,
+        winner_mask: value.winner_mask,
+        gross_pot: value.gross_pot,
+        payouts,
+        status: SettlementStatus::Pending,
+        transaction_id: None,
+        error: None,
+    }
+}
+
+fn apply_server_action_to_table(
+    table: &mut TableRecord,
+    table_id: &str,
+    actor: &str,
+    action: server_holdem::ServerAction,
+    request: &ActionRequest,
+    nonce: u64,
+    now: u64,
+) -> Result<
+    (
+        String,
+        RelationKind,
+        Option<SettlementRecord>,
+        TableResponse,
+    ),
+    ApiError,
+> {
+    migrate_legacy_server_table(table);
+    if !matches!(
+        &table.chain,
+        TableChainState::Mock | TableChainState::Confirmed { .. }
+    ) {
+        return Err(ApiError::conflict(
+            "Aleo table creation has not finalized yet",
+        ));
+    }
+    let TablePhase::Server(server_state) = &table.phase else {
+        return Err(ApiError::conflict(
+            "table does not have a server-side Hold'em state",
+        ));
+    };
+    let current_turn = server_state.current_turn;
+    let expected_actor = table
+        .players
+        .get(usize::from(current_turn))
+        .ok_or_else(|| ApiError::internal("current turn escapes the table seats"))?;
+    if expected_actor != actor {
+        return Err(ApiError::conflict(
+            "the authenticated wallet is not on turn",
+        ));
+    }
+    let relation = server_action_relation(action);
+    let transition = server_state.apply(action).map_err(ApiError::bad_request)?;
+    let job_id = hex::encode(opaque_digest(&[
+        b"zgame-aleo/server-holdem-action-v1",
+        table_id.as_bytes(),
+        actor.as_bytes(),
+        &nonce.to_le_bytes(),
+        request.kind.as_bytes(),
+        &request.amount.unwrap_or_default().to_le_bytes(),
+    ]));
+    let settlement = transition.settlement.as_ref().map(server_settlement_record);
+    table.deck = transition.state.deck;
+    table.phase = TablePhase::Server(transition.state);
+    table.turn_started_at = now;
+    // Server actions do not have an asynchronously progressing proof job.
+    // Keep the proof-mode field empty so a restored UI can never resume
+    // coordinator polling for a local action receipt.
+    table.last_job = None;
+    if let Some(value) = &settlement {
+        table.settlement = Some(value.clone());
+    }
+    let response = table_response(table)?;
+    Ok((job_id, relation, settlement, response))
 }
 
 fn prepared_relation(prepared: &PreparedBettingAction) -> RelationKind {
@@ -2629,7 +4106,7 @@ fn relation_manifest(state: &AppState, relation: RelationKind) -> Result<NativeF
         return NativeField::from_bytes_le(&deployment.parent.manifest_digest)
             .map_err(|error| ApiError::internal(format!("decode manifest field: {error}")));
     }
-    if state.network == AleoNetwork::Mock {
+    if state.network == AleoNetwork::Mock || state.gameplay_mode == GameplayMode::Server {
         return Ok(NativeField::from_u64(
             10_000 + u64::from(relation_tag(relation)),
         ));
@@ -2691,11 +4168,73 @@ fn post_action_phase(
     }
 }
 
+/// Apply an already-authenticated player action entirely in the service.
+///
+/// `aleo-game` still supplies the canonical Hold'em transition checks and
+/// chip-conservation rules, but no coordinator admission, proof job, RPC
+/// observation, or transaction submission is performed here. Street changes
+/// and showdown are resolved synchronously so the next player can act on the
+/// same request/response round trip.
+struct ServerTransition {
+    phase: TablePhase,
+    settlement: Option<SettlementRecord>,
+}
+
+fn post_server_action(
+    state: &AppState,
+    prepared: &PreparedBettingAction,
+    deck: [u8; aleo_varuna::DECK_SIZE],
+) -> Result<ServerTransition, ApiError> {
+    match prepared {
+        PreparedBettingAction::Continue(value) => Ok(ServerTransition {
+            phase: TablePhase::Betting(value.post_state.clone()),
+            settlement: None,
+        }),
+        PreparedBettingAction::CheckRoundAdvance(value) => {
+            resolve_server_round(state, &value.post_state, deck)
+        }
+        PreparedBettingAction::CallRoundAdvance(value) => {
+            resolve_server_round(state, &value.post_state, deck)
+        }
+        PreparedBettingAction::FoldUncontestedTerminal(value) => {
+            let winner_mask = 1u16 << value.public.winner_seat;
+            resolve_server_terminal(
+                state,
+                &value.post_state,
+                &value.witness.seats,
+                winner_mask,
+                value.public.gross_pot,
+                deck,
+            )
+        }
+    }
+}
+
 fn resolve_mock_terminal(
     state: &AppState,
     terminal: &TerminalTableState,
     deck: [u8; aleo_varuna::DECK_SIZE],
 ) -> Result<TablePhase, ApiError> {
+    Ok(resolve_server_terminal(
+        state,
+        terminal,
+        &terminal.seats,
+        0,
+        terminal.global.pot,
+        deck,
+    )?
+    .phase)
+}
+
+fn resolve_server_terminal(
+    state: &AppState,
+    terminal: &TerminalTableState,
+    pre_seats: &[SeatOpening; MAX_SEATS],
+    winner_mask: u16,
+    gross_pot: u64,
+    deck: [u8; aleo_varuna::DECK_SIZE],
+) -> Result<ServerTransition, ApiError> {
+    let settlement = settlement_record(terminal, pre_seats, winner_mask, gross_pot);
     let next_manifest = relation_manifest(state, RelationKind::NextHand)?;
     let table_bytes = field_digest(terminal.global.table_id)?;
     let lineage = NativeField::from_u64(nonzero_hash_u64(&[
@@ -2703,10 +4242,13 @@ fn resolve_mock_terminal(
         &table_bytes,
         &terminal.global.hand_id.to_le_bytes(),
     ]));
-    terminal
+    let next = terminal
         .prepare_next_hand(lineage, deck, next_manifest)
-        .map(|next| TablePhase::Betting(next.post_state))
-        .map_err(|error| ApiError::internal(error.to_string()))
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(ServerTransition {
+        phase: TablePhase::Betting(next.post_state),
+        settlement: Some(settlement),
+    })
 }
 
 fn enqueue_bounded_followup(
@@ -2816,12 +4358,23 @@ fn resolve_mock_round(
     reveal: &RevealTableState,
     deck: [u8; aleo_varuna::DECK_SIZE],
 ) -> Result<TablePhase, ApiError> {
+    Ok(resolve_server_round(state, reveal, deck)?.phase)
+}
+
+fn resolve_server_round(
+    state: &AppState,
+    reveal: &RevealTableState,
+    deck: [u8; aleo_varuna::DECK_SIZE],
+) -> Result<ServerTransition, ApiError> {
     if reveal.global.street < 5 {
         let manifest = relation_manifest(state, RelationKind::RevealComplete)?;
         let revealed = reveal
             .prepare_reveal_complete(deck, manifest)
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        return Ok(TablePhase::Betting(revealed.post_state));
+        return Ok(ServerTransition {
+            phase: TablePhase::Betting(revealed.post_state),
+            settlement: None,
+        });
     }
     if reveal.global.street != 5 {
         return Err(ApiError::internal(
@@ -2842,19 +4395,259 @@ fn resolve_mock_round(
         .post_state
         .prepare_showdown_terminal(terminal_manifest)
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    let next_manifest = relation_manifest(state, RelationKind::NextHand)?;
-    let table_bytes = field_digest(terminal.post_state.global.table_id)?;
-    let hand_bytes = terminal.post_state.global.hand_id.to_le_bytes();
-    let lineage = NativeField::from_u64(nonzero_hash_u64(&[
-        b"zgame-aleo/mock-next-hand-lineage-v1",
-        &table_bytes,
-        &hand_bytes,
-    ]));
-    let next = terminal
-        .post_state
-        .prepare_next_hand(lineage, deck, next_manifest)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    Ok(TablePhase::Betting(next.post_state))
+    resolve_server_terminal(
+        state,
+        &terminal.post_state,
+        &ready.post_state.seats,
+        terminal.public.winner_mask,
+        terminal.public.gross_pot,
+        deck,
+    )
+}
+
+fn settlement_record(
+    terminal: &TerminalTableState,
+    pre_seats: &[SeatOpening; MAX_SEATS],
+    winner_mask: u16,
+    gross_pot: u64,
+) -> SettlementRecord {
+    let payouts = std::array::from_fn(|index| {
+        terminal.seats[index]
+            .stack
+            .saturating_sub(pre_seats[index].stack)
+    });
+    SettlementRecord {
+        hand_id: terminal.global.hand_id,
+        winner_mask,
+        gross_pot,
+        payouts,
+        // The receipt is submitted separately by the server executor. Until
+        // that succeeds this record is explicitly pending, never an on-chain
+        // finality claim.
+        status: SettlementStatus::Pending,
+        transaction_id: None,
+        error: None,
+    }
+}
+
+fn execute_settlement_with_executor(
+    network: AleoNetwork,
+    execution: ExecutionConfig,
+    program: &str,
+    table_id: &str,
+    buy_in: u64,
+    settlement: &SettlementRecord,
+) -> Result<String, String> {
+    let table_bytes =
+        hex::decode(table_id).map_err(|_| "settlement table ID is not hexadecimal")?;
+    let table_field = NativeField::from_bytes_le(&table_bytes)
+        .map_err(|error| format!("decode settlement table ID: {error}"))?;
+    let commitment = opaque_digest(&[
+        b"zgame-aleo/server-settlement-v1",
+        table_id.as_bytes(),
+        &settlement.hand_id.to_le_bytes(),
+        &settlement.winner_mask.to_le_bytes(),
+        &settlement.gross_pot.to_le_bytes(),
+        &buy_in.to_le_bytes(),
+    ]);
+    let nullifier = opaque_digest(&[
+        b"zgame-aleo/server-settlement-nullifier-v1",
+        table_id.as_bytes(),
+        &settlement.hand_id.to_le_bytes(),
+    ]);
+    let settlement_key = opaque_digest(&[
+        b"zgame-aleo/server-settlement-key-v1",
+        table_id.as_bytes(),
+        &settlement.hand_id.to_le_bytes(),
+    ]);
+    let inputs = vec![
+        table_field.to_string(),
+        format!("{}u32", settlement.hand_id),
+        format!("{}u16", settlement.winner_mask),
+        format!("{}u64", settlement.gross_pot),
+        format!("{}u64", settlement.payouts[0]),
+        format!("{}u64", settlement.payouts[1]),
+        format!("{}u64", settlement.payouts[2]),
+        field_from_digest_text(commitment).map_err(|error| error.message)?,
+        field_from_digest_text(nullifier).map_err(|error| error.message)?,
+        field_from_digest_text(settlement_key).map_err(|error| error.message)?,
+    ];
+    macro_rules! execute {
+        ($network:ty, $name:literal) => {{
+            let signer = LeoCliExecutionSigner::<$network>::new(
+                &execution.leo_bin,
+                &execution.private_key,
+                $name,
+                &execution.rpc_url,
+                execution.priority_fee_microcredits,
+            )
+            .map_err(|error| error.to_string())?;
+            let transaction = signer
+                .sign_literal_execution(program, "settle_v1", &inputs)
+                .map_err(|error| error.to_string())?;
+            let transaction_id = transaction.transaction_id.clone();
+            let mut rpc = ExplorerAleoRpc::<$network>::new(
+                &execution.rpc_url,
+                $name,
+                execution.minimum_confirmations,
+            )
+            .map_err(|error| error.to_string())?;
+            rpc.broadcast_exact(&transaction.bytes)?;
+            Ok(transaction_id)
+        }};
+    }
+    match network {
+        AleoNetwork::Testnet => execute!(TestnetV0, "testnet"),
+        AleoNetwork::Mainnet => execute!(MainnetV0, "mainnet"),
+        AleoNetwork::Mock => Err("mock tables do not use the Aleo settlement executor".into()),
+    }
+}
+
+/// Submit the one chain-facing receipt outside the request and game-state
+/// locks. A terminal action has already advanced to the next hand locally, so
+/// waiting for Leo/RPC here would make an otherwise normal poker action stall
+/// every table sharing this process.
+fn schedule_settlement_submission(
+    state: &AppState,
+    table_id: String,
+    settlement: SettlementRecord,
+) {
+    let Some(execution) = state.settlement_execution.clone() else {
+        return;
+    };
+    let network = state.network;
+    let program = state.settlement_program.clone();
+    let game = Arc::clone(&state.game);
+    let snapshot_writer = state.snapshot_writer.clone();
+    let buy_in = game
+        .lock()
+        .ok()
+        .and_then(|store| store.tables.get(&table_id).map(|table| table.buy_in))
+        .unwrap_or(server_holdem::DEFAULT_BUY_IN);
+    tokio::spawn(async move {
+        let settlement_for_execution = settlement.clone();
+        let table_id_for_execution = table_id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            execute_settlement_with_executor(
+                network,
+                execution,
+                &program,
+                &table_id_for_execution,
+                buy_in,
+                &settlement_for_execution,
+            )
+        })
+        .await
+        .map_err(|error| format!("settlement task failed: {error}"))
+        .and_then(|result| result);
+
+        let Ok(mut store) = game.lock() else {
+            tracing::error!(table_id = %table_id, "settlement completion could not lock game state");
+            return;
+        };
+        let Some(table) = store.tables.get_mut(&table_id) else {
+            tracing::warn!(table_id = %table_id, "settlement completion table disappeared");
+            return;
+        };
+        let Some(current) = table.settlement.as_mut() else {
+            tracing::warn!(table_id = %table_id, "settlement completion record disappeared");
+            return;
+        };
+        // A retry or a newer hand may have replaced this record while the
+        // executor was running. Never overwrite a newer/submitted receipt.
+        if current.hand_id != settlement.hand_id
+            || current.transaction_id.is_some()
+            || !matches!(current.status, SettlementStatus::Pending)
+        {
+            return;
+        }
+        match result {
+            Ok(transaction_id) => {
+                current.status = SettlementStatus::Submitted;
+                current.transaction_id = Some(transaction_id);
+                current.error = None;
+            }
+            Err(error) => {
+                current.status = SettlementStatus::Failed;
+                current.error = Some(error);
+            }
+        }
+        if let Some(writer) = &snapshot_writer {
+            writer.submit(store.snapshot_payload());
+        } else if let Err(error) = store.persist() {
+            tracing::error!(table_id = %table_id, %error, "persist settlement completion failed");
+        }
+    });
+}
+
+fn schedule_server_settlement_submission(
+    state: &AppState,
+    server: Arc<ServerGameStore>,
+    table_id: String,
+    settlement: SettlementRecord,
+) {
+    let Some(execution) = state.settlement_execution.clone() else {
+        return;
+    };
+    let network = state.network;
+    let program = state.settlement_program.clone();
+    let buy_in = server
+        .table(&table_id)
+        .and_then(|table| table.lock().ok().map(|table| table.buy_in))
+        .unwrap_or(server_holdem::DEFAULT_BUY_IN);
+    tokio::spawn(async move {
+        let settlement_for_execution = settlement.clone();
+        let table_id_for_execution = table_id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            execute_settlement_with_executor(
+                network,
+                execution,
+                &program,
+                &table_id_for_execution,
+                buy_in,
+                &settlement_for_execution,
+            )
+        })
+        .await
+        .map_err(|error| format!("settlement task failed: {error}"))
+        .and_then(|result| result);
+        let Some(table_ref) = server.table(&table_id) else {
+            tracing::warn!(table_id = %table_id, "server settlement table disappeared");
+            return;
+        };
+        let changed = {
+            let Ok(mut table) = table_ref.lock() else {
+                tracing::error!(table_id = %table_id, "server settlement table lock poisoned");
+                return;
+            };
+            let Some(current) = table.settlement.as_mut() else {
+                tracing::warn!(table_id = %table_id, "server settlement record disappeared");
+                return;
+            };
+            if current.hand_id != settlement.hand_id
+                || current.transaction_id.is_some()
+                || !matches!(current.status, SettlementStatus::Pending)
+            {
+                false
+            } else {
+                match result {
+                    Ok(transaction_id) => {
+                        current.status = SettlementStatus::Submitted;
+                        current.transaction_id = Some(transaction_id);
+                        current.error = None;
+                    }
+                    Err(error) => {
+                        current.status = SettlementStatus::Failed;
+                        current.error = Some(error);
+                    }
+                }
+                true
+            }
+        };
+        if changed && let Err(error) = server.persist_table(&table_id) {
+            tracing::error!(table_id = %table_id, %error, "persist server settlement completion failed");
+        }
+    });
 }
 
 fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
@@ -2869,6 +4662,53 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
         TableChainState::Mock | TableChainState::Confirmed { .. }
     );
     match &table.phase {
+        TablePhase::Server(state) => Ok(TableResponse {
+            id: table.id.clone(),
+            phase: if state.finished {
+                "terminal"
+            } else {
+                "betting"
+            },
+            hand_id: state.hand_id,
+            call_seq: state.call_seq,
+            street: state.street,
+            current_turn: if state.current_turn == server_holdem::NO_SEAT {
+                None
+            } else {
+                table.players.get(usize::from(state.current_turn)).cloned()
+            },
+            current_bet: state.current_bet,
+            min_raise: state.min_raise,
+            // ServerHoldemState::pot already includes every committed chip,
+            // including the current street. Do not add seat bets again.
+            pot: state.pot,
+            seats: table
+                .players
+                .iter()
+                .enumerate()
+                .map(|(index, address)| {
+                    let seat = state.seats[index];
+                    SeatResponse {
+                        seat: index,
+                        address: address.clone(),
+                        stack: seat.stack,
+                        bet: seat.bet,
+                        total_bet: seat.total_bet,
+                        folded: seat.folded,
+                        all_in: seat.all_in,
+                    }
+                })
+                .collect(),
+            available_actions: if chain_ready {
+                state.available_actions()
+            } else {
+                Vec::new()
+            },
+            last_job: table.last_job.clone(),
+            chain_status,
+            creation_call: creation_call.clone(),
+            settlement: table.settlement.clone(),
+        }),
         TablePhase::Betting(state) => {
             let current_turn = table
                 .players
@@ -2916,12 +4756,19 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
                 current_turn,
                 current_bet: state.global.current_bet,
                 min_raise: state.global.min_raise,
-                pot: state.global.pot,
+                pot: state.global.pot.saturating_add(
+                    state
+                        .bets
+                        .iter()
+                        .take(usize::from(state.global.seat_capacity))
+                        .sum::<u64>(),
+                ),
                 seats: betting_seats(table, state),
                 available_actions,
                 last_job: table.last_job.clone(),
                 chain_status,
                 creation_call: creation_call.clone(),
+                settlement: table.settlement.clone(),
             })
         }
         TablePhase::Reveal(state) => Ok(TableResponse {
@@ -2955,6 +4802,7 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             last_job: table.last_job.clone(),
             chain_status,
             creation_call: creation_call.clone(),
+            settlement: table.settlement.clone(),
         }),
         TablePhase::Ready(state) => Ok(TableResponse {
             id: table.id.clone(),
@@ -2971,6 +4819,7 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             last_job: table.last_job.clone(),
             chain_status,
             creation_call: creation_call.clone(),
+            settlement: table.settlement.clone(),
         }),
         TablePhase::Terminal(state) => Ok(TableResponse {
             id: table.id.clone(),
@@ -2987,6 +4836,7 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             last_job: table.last_job.clone(),
             chain_status,
             creation_call,
+            settlement: table.settlement.clone(),
         }),
     }
 }
@@ -3202,6 +5052,7 @@ fn local_initial_table(
     )
 }
 
+#[cfg(test)]
 fn local_initial_table_with_deck_and_timeouts(
     network: AleoNetwork,
     players: &[String],
@@ -3210,6 +5061,27 @@ fn local_initial_table_with_deck_and_timeouts(
     betting_timeout_blocks: u32,
     reveal_timeout_blocks: u32,
 ) -> Result<BettingTableState, ApiError> {
+    local_initial_table_with_deck_and_timeouts_and_buy_in(
+        network,
+        players,
+        nonce,
+        deck,
+        betting_timeout_blocks,
+        reveal_timeout_blocks,
+        server_holdem::DEFAULT_BUY_IN,
+    )
+}
+
+fn local_initial_table_with_deck_and_timeouts_and_buy_in(
+    network: AleoNetwork,
+    players: &[String],
+    nonce: u64,
+    deck: [u8; aleo_varuna::DECK_SIZE],
+    betting_timeout_blocks: u32,
+    reveal_timeout_blocks: u32,
+    buy_in: u64,
+) -> Result<BettingTableState, ApiError> {
+    server_holdem::validate_buy_in(buy_in).map_err(ApiError::bad_request)?;
     let table_seed = 50_000u64.saturating_add(nonce);
     let table = if network == AleoNetwork::Mock {
         NativeField::from_u64(table_seed)
@@ -3238,15 +5110,26 @@ fn local_initial_table_with_deck_and_timeouts(
     };
     let mut seats = [empty_seat(); MAX_SEATS];
     for (index, address) in players.iter().enumerate() {
+        let (stack, bet) = match index {
+            0 => (
+                buy_in.saturating_sub(server_holdem::SMALL_BLIND),
+                server_holdem::SMALL_BLIND,
+            ),
+            1 => (
+                buy_in.saturating_sub(server_holdem::BIG_BLIND),
+                server_holdem::BIG_BLIND,
+            ),
+            _ => (buy_in, 0),
+        };
         seats[index] = SeatOpening {
             address_commitment: player_address_field(network, address)?,
             key_commitment: NativeField::from_u64(nonzero_hash_u64(&[
                 b"zgame-aleo/seat-key-v1",
                 address.as_bytes(),
             ])),
-            stack: 95,
-            bet: 5,
-            total_bet: 5,
+            stack,
+            bet,
+            total_bet: bet,
             pending_addon: 0,
             status: 2,
             folded: false,
@@ -3261,20 +5144,24 @@ fn local_initial_table_with_deck_and_timeouts(
         hand_id: 1,
         call_seq: 0,
         street: 2,
-        current_turn: 0,
+        current_turn: 2,
         seat_capacity: 3,
         button: 2,
         acted_mask: 0,
         occupied_mask: participant_mask,
         live_mask: participant_mask,
         active_mask: participant_mask,
-        matched_mask: participant_mask,
+        matched_mask: 0b010,
         dealt_mask: participant_mask,
         deck_contributor_mask: participant_mask,
-        current_bet: 5,
-        min_raise: 5,
+        current_bet: 10,
+        min_raise: 10,
+        // Current-street blind postings remain in `bets`; the canonical
+        // Aleo state moves them into `pot` when the street closes.
         pot: 0,
-        chip_pool: 300,
+        chip_pool: buy_in
+            .checked_mul(server_holdem::SEATS as u64)
+            .ok_or_else(|| ApiError::bad_request("buy-in chip pool overflows"))?,
         reveal_phase: 0,
         community_cards_count: 0,
         cards_dealt: 6,
@@ -3287,14 +5174,14 @@ fn local_initial_table_with_deck_and_timeouts(
         rules,
         global,
         seats,
-        bets: [5, 5, 5, 0, 0, 0, 0, 0, 0],
+        bets: [5, 10, 0, 0, 0, 0, 0, 0, 0],
         lifecycle: BettingLifecycle {
             table_id: table,
             hand_id: 1,
             call_seq: 0,
             street: 2,
-            current_turn: 0,
-            deadline_subject: 0,
+            current_turn: 2,
+            deadline_subject: 2,
             timeout_blocks: betting_timeout_blocks,
             time_bank_root: NativeField::from_u64(table_value.saturating_add(3)),
         },
@@ -3504,7 +5391,11 @@ mod tests {
             minimum_confirmations: 2,
             betting_timeout_blocks: DEFAULT_BETTING_TIMEOUT_BLOCKS,
             reveal_timeout_blocks: DEFAULT_REVEAL_TIMEOUT_BLOCKS,
+            server_turn_timeout_seconds: 90,
+            gameplay_mode: GameplayMode::Server,
             proving: None,
+            settlement_execution: None,
+            settlement_program: "zgame_poker_settlement_v1.aleo".into(),
         }
     }
 
@@ -3564,38 +5455,16 @@ mod tests {
         app: &Router,
         token: &str,
         table_id: &str,
-        address: &str,
+        _address: &str,
         kind: &str,
     ) -> serde_json::Value {
         let response = app
             .clone()
             .oneshot(
-                Request::post(format!("/api/aleo/tables/{table_id}/actions/preview"))
+                Request::post(format!("/api/aleo/tables/{table_id}/actions/server"))
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(serde_json::json!({ "kind": kind }).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        let preview: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let message = hex::decode(preview["message_hex"].as_str().unwrap()).unwrap();
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post(format!("/api/aleo/tables/{table_id}/actions/submit"))
-                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "preview_id": preview["preview_id"],
-                            "signature": mock_action_signature(address, &message),
-                        })
-                        .to_string(),
-                    ))
                     .unwrap(),
             )
             .await
@@ -3673,6 +5542,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         let response = app
+            .clone()
             .oneshot(
                 Request::get("/api/aleo/auth/me")
                     .header(header::AUTHORIZATION, format!("Bearer {}", session.token))
@@ -3743,9 +5613,12 @@ mod tests {
             TableRecord {
                 id: id.clone(),
                 players: players.clone(),
+                buy_in: server_holdem::DEFAULT_BUY_IN,
                 phase: TablePhase::Betting(betting),
                 deck: std::array::from_fn(|index| index as u8),
                 last_job: Some("durable-job".into()),
+                settlement: None,
+                turn_started_at: unix_seconds(),
                 chain: TableChainState::Mock,
             },
         );
@@ -3762,6 +5635,57 @@ mod tests {
         };
         assert_eq!(state.logical_head().unwrap(), expected_head);
         assert!(matches!(table.chain, TableChainState::Mock));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn server_snapshot_writer_merges_concurrent_table_updates() {
+        let root = test_root("server-snapshot-writer");
+        let path = root.join("game").join("game.borsh");
+        let loaded = GameStore::open_with_sync(Some(path.clone()), false).unwrap();
+        let writer = AsyncSnapshotWriter::start(path.clone(), loaded.snapshot_payload());
+        let server = ServerGameStore::from_game(loaded, Some(Arc::clone(&writer)));
+        let players = vec!["mock:alice".into(), "mock:bob".into(), "mock:carol".into()];
+
+        for nonce in [101, 202] {
+            let betting = local_initial_table(AleoNetwork::Mock, &players, nonce).unwrap();
+            let id = field_hex(betting.global.table_id).unwrap();
+            server
+                .insert_table(TableRecord {
+                    id: id.clone(),
+                    players: players.clone(),
+                    buy_in: server_holdem::DEFAULT_BUY_IN,
+                    phase: TablePhase::Betting(betting),
+                    deck: std::array::from_fn(|index| index as u8),
+                    last_job: Some(format!("job-{nonce}")),
+                    settlement: None,
+                    turn_started_at: unix_seconds(),
+                    chain: TableChainState::Mock,
+                })
+                .unwrap();
+            server.persist_table(&id).unwrap();
+        }
+
+        let mut restored = None;
+        for _ in 0..100 {
+            if let Ok(store) = GameStore::open_with_sync(Some(path.clone()), false)
+                && store.tables.len() == 2
+            {
+                restored = Some(store);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let restored = restored.expect("async server snapshot did not converge");
+        assert_eq!(restored.tables.len(), 2);
+        assert!(restored.tables.values().all(|table| {
+            table
+                .last_job
+                .as_deref()
+                .is_some_and(|job| job.starts_with("job-"))
+        }));
+        drop(server);
+        drop(writer);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3799,9 +5723,12 @@ mod tests {
         let table = TableRecord {
             id: field_hex(state.global.table_id).unwrap(),
             players,
+            buy_in: server_holdem::DEFAULT_BUY_IN,
             phase: TablePhase::Betting(state),
             deck: std::array::from_fn(|index| index as u8),
             last_job: None,
+            settlement: None,
+            turn_started_at: unix_seconds(),
             chain: TableChainState::Prepared {
                 expected,
                 call: call.clone(),
@@ -3814,6 +5741,31 @@ mod tests {
     }
 
     #[test]
+    fn custom_buy_in_is_committed_in_the_aleo_genesis_state() {
+        let players = vec![
+            "mock:alice".to_owned(),
+            "mock:bob".to_owned(),
+            "mock:carol".to_owned(),
+        ];
+        let state = local_initial_table_with_deck_and_timeouts_and_buy_in(
+            AleoNetwork::Mock,
+            &players,
+            17,
+            std::array::from_fn(|index| index as u8),
+            DEFAULT_BETTING_TIMEOUT_BLOCKS,
+            DEFAULT_REVEAL_TIMEOUT_BLOCKS,
+            250,
+        )
+        .unwrap();
+        assert_eq!(state.global.chip_pool, 750);
+        assert_eq!(state.seats[0].stack, 245);
+        assert_eq!(state.seats[0].bet, 5);
+        assert_eq!(state.seats[1].stack, 240);
+        assert_eq!(state.seats[1].bet, 10);
+        assert_eq!(state.seats[2].stack, 250);
+    }
+
+    #[test]
     fn explorer_field_table_id_maps_to_the_coordinator_key() {
         assert_eq!(
             canonical_table_id("145045478427176172933208819094996480851field").unwrap(),
@@ -3822,7 +5774,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mock_wallet_signs_server_generated_action_bytes_and_advances_native_state() {
+    async fn server_gameplay_does_not_create_action_proofs() {
         let app = router(&config()).unwrap();
         let token = mock_session_token_for(&app, "mock:alice").await;
         let response = app
@@ -3846,7 +5798,7 @@ mod tests {
             table["available_actions"]
                 .as_array()
                 .unwrap()
-                .contains(&serde_json::json!("check"))
+                .contains(&serde_json::json!("call"))
         );
 
         let response = app
@@ -3855,33 +5807,28 @@ mod tests {
                 Request::post(format!("/api/aleo/tables/{table_id}/actions/preview"))
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"kind":"check"}"#))
+                    .body(Body::from(r#"{"kind":"call"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let preview: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        assert_eq!(preview["relation"], "check_continue");
-        let preview_id = preview["preview_id"].as_str().unwrap();
-        let message = hex::decode(preview["message_hex"].as_str().unwrap()).unwrap();
-        let signature = mock_action_signature("mock:alice", &message);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("does not create action previews")
+        );
 
         let response = app
             .clone()
             .oneshot(
-                Request::post(format!("/api/aleo/tables/{table_id}/actions/submit"))
+                Request::post(format!("/api/aleo/tables/{table_id}/actions/server"))
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "preview_id": preview_id,
-                            "signature": signature,
-                        })
-                        .to_string(),
-                    ))
+                    .body(Body::from(r#"{"kind":"call"}"#))
                     .unwrap(),
             )
             .await
@@ -3893,23 +5840,231 @@ mod tests {
         assert_eq!(submitted["status"], "finalized");
         assert_eq!(submitted["table"]["call_seq"], 1);
         assert_eq!(submitted["table"]["current_turn"], "mock:bob");
-        let job_id = submitted["job_id"].as_str().unwrap();
+        assert!(submitted["table"]["last_job"].is_null());
+        let action_receipt = submitted["job_id"].as_str().unwrap();
 
         let response = app
             .oneshot(
-                Request::get(format!("/api/aleo/jobs/{job_id}"))
+                Request::get(format!("/api/aleo/jobs/{action_receipt}"))
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("local receipts, not proof jobs")
+        );
+    }
+
+    #[tokio::test]
+    async fn server_action_fast_path_advances_without_a_wallet_signature() {
+        let app = router(&config()).unwrap();
+        let token = mock_session_token_for(&app, "mock:alice").await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/aleo/tables")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"players":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let job: serde_json::Value =
+        let table: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
-        assert_eq!(job["relation"], "check_continue");
-        assert_eq!(job["status"], "finalized");
+        let table_id = table["id"].as_str().unwrap();
+        assert_eq!(table["current_turn"], "mock:alice");
+        let response = app
+            .oneshot(
+                Request::post(format!("/api/aleo/tables/{table_id}/actions/server"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"call"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(result["status"], "finalized");
+        assert_eq!(result["table"]["current_turn"], "mock:bob");
+        assert_eq!(result["table"]["call_seq"], 1);
+    }
+
+    #[tokio::test]
+    async fn sustained_server_actions_stay_local_and_do_not_create_proof_jobs() {
+        let app = router(&config()).unwrap();
+        let tokens = HashMap::from([
+            (
+                "mock:alice",
+                mock_session_token_for(&app, "mock:alice").await,
+            ),
+            ("mock:bob", mock_session_token_for(&app, "mock:bob").await),
+            (
+                "mock:carol",
+                mock_session_token_for(&app, "mock:carol").await,
+            ),
+        ]);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/aleo/tables")
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", tokens["mock:alice"]),
+                    )
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"players":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let created: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let table_id = created["id"].as_str().unwrap().to_owned();
+        let mut actor = created["current_turn"].as_str().unwrap().to_owned();
+        let mut action_receipt = String::new();
+
+        // Folding is intentionally cheap but still exercises authentication,
+        // table locking, persistence scheduling and next-hand creation. It
+        // must never queue a Varuna job or contact Aleo RPC.
+        for _ in 0..48 {
+            let result =
+                submit_mock_action(&app, &tokens[actor.as_str()], &table_id, &actor, "fold").await;
+            assert_eq!(result["status"], "finalized");
+            action_receipt = result["job_id"].as_str().unwrap().to_owned();
+            actor = result["table"]["current_turn"].as_str().unwrap().to_owned();
+        }
+
+        let response = app
+            .oneshot(
+                Request::get(format!("/api/aleo/jobs/{action_receipt}"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", tokens["mock:alice"]),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn create_table_uses_validated_buy_in_for_each_server_stack() {
+        let app = router(&config()).unwrap();
+        let token = mock_session_token_for(&app, "mock:alice").await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/aleo/tables")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"players":[],"buy_in":250}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let table: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let stacks = table["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seat| seat["stack"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(stacks, vec![250, 245, 240]);
+
+        let response = app
+            .oneshot(
+                Request::post("/api/aleo/tables")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"players":[],"buy_in":5}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn testnet_server_action_never_touches_rpc_or_proof_runtime() {
+        let mut server_config = config();
+        server_config.network = AleoNetwork::Testnet;
+        server_config.rpc_url = "http://127.0.0.1:1".into();
+        let state = AppState::new(&server_config).unwrap();
+        assert!(state.proving.is_none());
+        let server = state.server_game.clone().unwrap();
+
+        let rng = &mut TestRng::default();
+        let players = (0..3)
+            .map(|_| {
+                let key = PrivateKey::<TestnetV0>::new(rng).unwrap();
+                Address::try_from(&key).unwrap().to_string()
+            })
+            .collect::<Vec<_>>();
+        let betting = local_initial_table(AleoNetwork::Testnet, &players, 31).unwrap();
+        let actor = players[usize::from(betting.global.current_turn)].clone();
+        let table_id = field_hex(betting.global.table_id).unwrap();
+        server
+            .insert_table(TableRecord {
+                id: table_id.clone(),
+                players: players.clone(),
+                buy_in: server_holdem::DEFAULT_BUY_IN,
+                phase: TablePhase::Betting(betting),
+                deck: std::array::from_fn(|index| index as u8),
+                last_job: None,
+                settlement: None,
+                turn_started_at: unix_seconds(),
+                // The genesis transaction is treated as already bought in;
+                // this action must not attempt to observe it again.
+                chain: TableChainState::Confirmed {
+                    transaction_id: "at1testnet-genesis".into(),
+                    block_height: 1,
+                },
+            })
+            .unwrap();
+
+        let claims = SessionClaims {
+            version: 1,
+            address: actor,
+            audience: server_config.audience,
+            expires_at: unix_seconds().saturating_add(300),
+        };
+        let result = server_action_per_table(
+            &state,
+            server,
+            table_id,
+            claims,
+            ActionRequest {
+                kind: "call".into(),
+                amount: None,
+            },
+            server_holdem::ServerAction::Call,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(result.status, "finalized");
+        assert_eq!(result.table.call_seq, 1);
     }
 
     #[tokio::test]
@@ -3940,6 +6095,18 @@ mod tests {
         assert_eq!(second["table"]["hand_id"], 2);
         assert_eq!(second["table"]["call_seq"], 0);
         assert_eq!(second["table"]["phase"], "betting");
+        assert_eq!(second["table"]["settlement"]["hand_id"], 1);
+        assert_eq!(second["table"]["settlement"]["status"], "pending");
+        let settlement = app
+            .oneshot(
+                Request::get(format!("/api/aleo/tables/{table_id}/settlement"))
+                    .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(settlement.status(), StatusCode::OK);
     }
 
     #[test]
@@ -3947,27 +6114,27 @@ mod tests {
         let players = vec!["mock:alice".into(), "mock:bob".into(), "mock:carol".into()];
         let state = local_initial_table(AleoNetwork::Mock, &players, 1).unwrap();
         assert_eq!(state.global.pot, 0);
-        let PreparedBettingAction::Continue(alice) = state
-            .prepare_action(BettingAction::Check, NativeField::from_u64(10_001))
+        let PreparedBettingAction::Continue(carol) = state
+            .prepare_action(BettingAction::Call, NativeField::from_u64(10_001))
             .unwrap()
         else {
-            panic!("first check must stay in the betting relation")
+            panic!("button call must stay in the betting relation")
         };
-        let PreparedBettingAction::Continue(bob) = alice
+        let PreparedBettingAction::Continue(alice) = carol
             .post_state
-            .prepare_action(BettingAction::Check, NativeField::from_u64(10_001))
+            .prepare_action(BettingAction::Call, NativeField::from_u64(10_001))
             .unwrap()
         else {
-            panic!("second check must stay in the betting relation")
+            panic!("small blind call must stay in the betting relation")
         };
-        let PreparedBettingAction::CheckRoundAdvance(carol) = bob
+        let PreparedBettingAction::CheckRoundAdvance(bob) = alice
             .post_state
             .prepare_action(BettingAction::Check, NativeField::from_u64(10_006))
             .unwrap()
         else {
-            panic!("third check must close the round")
+            panic!("big blind check must close the round")
         };
-        let revealed = carol
+        let revealed = bob
             .post_state
             .prepare_reveal_complete(
                 std::array::from_fn(|index| index as u8),
@@ -3975,7 +6142,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(revealed.post_state.global.street, 3);
-        assert_eq!(revealed.post_state.global.pot, 15);
+        assert_eq!(revealed.post_state.global.pot, 30);
 
         fn close_checked_round(state: BettingTableState) -> RevealTableState {
             let PreparedBettingAction::Continue(first) = state
@@ -4021,5 +6188,137 @@ mod tests {
         };
         assert_eq!(next_hand.global.hand_id, 2);
         assert_eq!(next_hand.global.call_seq, 0);
+    }
+
+    #[test]
+    fn server_gameplay_advances_rounds_without_a_proving_runtime() {
+        let app_state = AppState::new(&config()).unwrap();
+        assert!(app_state.proving.is_none());
+        let players = vec!["mock:alice".into(), "mock:bob".into(), "mock:carol".into()];
+        let initial = local_initial_table(AleoNetwork::Mock, &players, 21).unwrap();
+        let PreparedBettingAction::Continue(first) = initial
+            .prepare_action(BettingAction::Call, NativeField::from_u64(1))
+            .unwrap()
+        else {
+            panic!("first check must stay in betting")
+        };
+        let PreparedBettingAction::Continue(second) = first
+            .post_state
+            .prepare_action(BettingAction::Call, NativeField::from_u64(1))
+            .unwrap()
+        else {
+            panic!("second check must stay in betting")
+        };
+        let PreparedBettingAction::CheckRoundAdvance(closing) = second
+            .post_state
+            .prepare_action(BettingAction::Check, NativeField::from_u64(1))
+            .unwrap()
+        else {
+            panic!("third check must close the round")
+        };
+        let phase = post_server_action(
+            &app_state,
+            &PreparedBettingAction::CheckRoundAdvance(closing),
+            std::array::from_fn(|index| index as u8),
+        )
+        .unwrap()
+        .phase;
+        let TablePhase::Betting(next_street) = phase else {
+            panic!("server transition must return to betting")
+        };
+        assert_eq!(next_street.global.street, 3);
+    }
+
+    #[test]
+    fn server_gameplay_runs_all_streets_and_records_one_settlement() {
+        let app_state = AppState::new(&config()).unwrap();
+        let players = vec!["mock:alice".into(), "mock:bob".into(), "mock:carol".into()];
+        let mut betting = local_initial_table(AleoNetwork::Mock, &players, 22).unwrap();
+        let deck = std::array::from_fn(|index| index as u8);
+
+        // The native game uses street 3 for flop betting and street 4 for
+        // turn/river betting; closing street 4 performs showdown and opens
+        // the next hand.
+        for expected_street in [3u8, 4] {
+            let first_action = if betting.global.current_bet == 0 {
+                BettingAction::Check
+            } else {
+                BettingAction::Call
+            };
+            let PreparedBettingAction::Continue(first) = betting
+                .prepare_action(first_action, NativeField::from_u64(1))
+                .unwrap()
+            else {
+                panic!("the first action of a round must continue betting")
+            };
+            let second_action = if first.post_state.global.current_bet == 0 {
+                BettingAction::Check
+            } else {
+                BettingAction::Call
+            };
+            let PreparedBettingAction::Continue(second) = first
+                .post_state
+                .prepare_action(second_action, NativeField::from_u64(1))
+                .unwrap()
+            else {
+                panic!("the second action of a round must continue betting")
+            };
+            let PreparedBettingAction::CheckRoundAdvance(closing) = second
+                .post_state
+                .prepare_action(BettingAction::Check, NativeField::from_u64(1))
+                .unwrap()
+            else {
+                panic!("the third check must close the betting round")
+            };
+            let transition = post_server_action(
+                &app_state,
+                &PreparedBettingAction::CheckRoundAdvance(closing),
+                deck,
+            )
+            .unwrap();
+            let TablePhase::Betting(next) = transition.phase else {
+                panic!("server mode must resolve the reveal synchronously")
+            };
+            assert_eq!(next.global.street, expected_street);
+            assert!(transition.settlement.is_none());
+            betting = next;
+        }
+
+        let PreparedBettingAction::Continue(first) = betting
+            .prepare_action(BettingAction::Check, NativeField::from_u64(1))
+            .unwrap()
+        else {
+            panic!("river action must continue betting")
+        };
+        let PreparedBettingAction::Continue(second) = first
+            .post_state
+            .prepare_action(BettingAction::Check, NativeField::from_u64(1))
+            .unwrap()
+        else {
+            panic!("river action must continue betting")
+        };
+        let PreparedBettingAction::CheckRoundAdvance(closing) = second
+            .post_state
+            .prepare_action(BettingAction::Check, NativeField::from_u64(1))
+            .unwrap()
+        else {
+            panic!("river check must close the betting round")
+        };
+        let transition = post_server_action(
+            &app_state,
+            &PreparedBettingAction::CheckRoundAdvance(closing),
+            deck,
+        )
+        .unwrap();
+        let TablePhase::Betting(next) = transition.phase else {
+            panic!("server mode must start the next hand immediately")
+        };
+        assert_eq!(next.global.hand_id, 2);
+        assert_eq!(next.global.street, 2);
+        assert_eq!(next.global.call_seq, 0);
+        assert!(matches!(
+            transition.settlement.unwrap().status,
+            SettlementStatus::Pending
+        ));
     }
 }

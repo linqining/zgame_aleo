@@ -1,5 +1,9 @@
 # zgame_aleo
 
+The proposed trust-boundary migration that removes production dependence on
+transaction replay is documented in
+[`docs/TRUST_MODEL_NO_TRANSACTION_REPLAY.md`](docs/TRUST_MODEL_NO_TRANSACTION_REPLAY.md).
+
 An Aleo-native implementation of incremental poker state proofs and bounded
 asynchronous finality.
 
@@ -32,22 +36,52 @@ reconciles those snapshots against the coordinator's authenticated tentative
 head and restores the exact relation-produced state artifact; no legacy
 `proving_service` state schema or host-game mapping is loaded.
 
-The public product surfaces now also live in this repository:
+For normal product play, set `ZGAME_ALEO_GAMEPLAY_MODE=server` (the default).
+In this mode wallet authentication remains enforced, while the browser uses
+`POST /api/aleo/tables/:table_id/actions/server` for check/call/bet/raise/fold.
+Those actions do not request another wallet signature, build an Aleo action
+statement, start a proof job, admit coordinator work, or call Aleo RPC. Street
+transitions and hand resolution run in the durable server state machine. Table
+genesis/buy-in remains the chain boundary: `POST /api/aleo/tables` accepts a
+uniform `buy_in` (default `100`, minimum one big blind), records the same
+three-seat chip pool in the Aleo genesis call, and initializes the server
+stacks from that amount. The final settlement receipt commits the table, hand,
+payouts, and buy-in. This is a protocol commitment, not an Aleo credit-custody
+transfer; production custody still requires a separately deployed funding
+program and canonical confirmation observer before a player is marked funded.
+The original proof pipeline is available explicitly with
+`ZGAME_ALEO_GAMEPLAY_MODE=proof` for protocol/deployment validation.
+Server mode submits one settlement-only receipt for each completed hand through
+the configured Leo executor (`ZGAME_ALEO_SETTLEMENT_PRIVATE_KEY`) to
+`zgame_poker_settlement_v1.aleo/settle_v1`. The endpoint
+`/api/aleo/tables/:table_id/settlement` reports `pending`, `submitted`,
+`confirmed`, or `failed`; it never labels an off-chain record as settled. A
+`pending` or `failed` record without a transaction ID can be retried through
+`POST /api/aleo/tables/:table_id/settlement/retry`; submitted transaction IDs
+are never regenerated. Terminal actions return after the local next-hand state
+is persisted; Leo/RPC settlement submission runs in the background, so
+`pending` means that submission is queued or in progress. Deploy and initialize
+`crates/aleo-varuna/leo/zgame_poker_settlement_v1.aleo` before enabling this
+executor. `/actions/timeout` folds a stalled turn after
+`ZGAME_ALEO_SERVER_TURN_TIMEOUT_SECONDS` and follows the same final receipt
+path. With a `ZGAME_ALEO_DATA_DIR`, server mode uses atomic snapshot replacement
+without a disk `fsync` on every action for lower latency; set
+`ZGAME_ALEO_SYNC_PERSIST=1` when strict per-action durability is required.
+
+The public product surfaces are split by responsibility:
 
 - `aleo-mental-poker` is the shared Aleo-native BLS12-377 browser/service
   protocol implementation.
-- `web/client-wasm-aleo` exports its browser bindings and produces the actual
-  `.wasm` consumed by Vite.
+- The browser frontend lives in the sibling `/Users/mac/projects/zgame_web`
+  repository and is deployed from its `dist/` directory. This repository no
+  longer contains a deployable web application.
 - `zgame-aleo-server` exposes one-time Aleo wallet challenge/session endpoints.
-- `web/app` uses the official Leo and Shield adapters, authenticates the exact
-  challenge bytes, and initializes a wallet-bound native protocol key in WASM.
 
 Build and verify these surfaces with:
 
 ```bash
 cargo test --workspace
-wasm-pack build --target web --release web/client-wasm-aleo
-cd web/app && pnpm install && pnpm test && pnpm build
+cd /Users/mac/projects/zgame_web && pnpm install --frozen-lockfile && pnpm build
 ```
 
 The browser wallet/WASM smoke flow has been verified locally with two isolated

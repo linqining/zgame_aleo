@@ -4,11 +4,7 @@
 //! verifying keys and program checksum byte-for-byte, and proves only a new
 //! `credits.aleo/fee_public` transition with a higher explicit base fee.
 
-use std::{
-    fs,
-    path::PathBuf,
-    str::FromStr,
-};
+use std::{fs, path::PathBuf, str::FromStr};
 
 use rand10::rng;
 use snarkvm_console::{
@@ -19,10 +15,7 @@ use snarkvm_console::{
 };
 use snarkvm_ledger_block::Transaction;
 use snarkvm_ledger_query::{QueryTrait, RestQuery};
-use snarkvm_ledger_store::{
-    ConsensusStore,
-    helpers::memory::ConsensusMemory,
-};
+use snarkvm_ledger_store::{ConsensusStore, helpers::memory::ConsensusMemory};
 use snarkvm_synthesizer::VM;
 
 const DEFAULT_TESTNET_ENDPOINT: &str = "https://api.explorer.provable.com/v1";
@@ -59,7 +52,14 @@ impl QueryTrait<TestnetV0> for PublicTestnetQuery {
 
 fn main() -> Result<(), String> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let [template_path, private_key_path, base_fee, output_path, priority_fee @ ..] = args.as_slice() else {
+    let [
+        template_path,
+        private_key_path,
+        base_fee,
+        output_path,
+        priority_fee @ ..,
+    ] = args.as_slice()
+    else {
         return Err(
             "usage: deployment_refee <saved-deployment.json> <private-key-file> <base-fee-microcredits> <new-output-transaction.json> [priority-fee-microcredits]".into(),
         );
@@ -92,17 +92,31 @@ fn main() -> Result<(), String> {
 
     let private_key = PrivateKey::<TestnetV0>::from_str(
         fs::read_to_string(&private_key_path)
-            .map_err(|error| format!("read private key file {}: {error}", private_key_path.display()))?
+            .map_err(|error| {
+                format!(
+                    "read private key file {}: {error}",
+                    private_key_path.display()
+                )
+            })?
             .trim(),
     )
     .map_err(|error| format!("parse Testnet private key: {error}"))?;
     let template = serde_json::from_str::<Transaction<TestnetV0>>(
-        &fs::read_to_string(&template_path)
-            .map_err(|error| format!("read saved deployment {}: {error}", template_path.display()))?,
+        &fs::read_to_string(&template_path).map_err(|error| {
+            format!("read saved deployment {}: {error}", template_path.display())
+        })?,
     )
-    .map_err(|error| format!("parse saved deployment {}: {error}", template_path.display()))?;
+    .map_err(|error| {
+        format!(
+            "parse saved deployment {}: {error}",
+            template_path.display()
+        )
+    })?;
     let Transaction::Deploy(_, deployment_id, owner, deployment, _) = template else {
-        return Err(format!("{} is not a deployment transaction", template_path.display()));
+        return Err(format!(
+            "{} is not a deployment transaction",
+            template_path.display()
+        ));
     };
     let program_id = deployment.program().id().to_string();
 
@@ -115,7 +129,13 @@ fn main() -> Result<(), String> {
     let vm = VM::from(store).map_err(|error| format!("initialize snarkVM: {error}"))?;
     let mut rng = rng();
     let authorization = vm
-        .authorize_fee_public(&private_key, base_fee, priority_fee, deployment_id, &mut rng)
+        .authorize_fee_public(
+            &private_key,
+            base_fee,
+            priority_fee,
+            deployment_id,
+            &mut rng,
+        )
         .map_err(|error| format!("authorize explicit public fee: {error}"))?;
     let fee = vm
         .execute_fee_authorization(authorization, Some(&query), &mut rng)
@@ -128,7 +148,12 @@ fn main() -> Result<(), String> {
         serde_json::to_vec_pretty(&transaction)
             .map_err(|error| format!("encode deployment transaction: {error}"))?,
     )
-    .map_err(|error| format!("write deployment transaction {}: {error}", output_path.display()))?;
+    .map_err(|error| {
+        format!(
+            "write deployment transaction {}: {error}",
+            output_path.display()
+        )
+    })?;
     println!("program={program_id}");
     println!("transaction_id={}", transaction.id());
     println!("base_fee_microcredits={base_fee}");

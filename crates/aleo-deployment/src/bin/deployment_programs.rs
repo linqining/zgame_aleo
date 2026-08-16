@@ -5,10 +5,18 @@ use std::{
     process::ExitCode,
 };
 
-use aleo_deployment::{canonical_program_artifacts, DEPLOYMENT_NETWORK};
+use aleo_deployment::{DEPLOYMENT_NETWORK, canonical_program_artifacts};
 
 const LEO_VERSION: &str = "4.4.1";
 const DEPLOY_HELPER_PROGRAM: &str = "zgame_deploy_helper_v1.aleo";
+const ACTION_AUTH_WRAPPERS: [&str; 6] = [
+    "zgame_poker_betting_core_v1.aleo",
+    "zgame_poker_betting_raise_v1.aleo",
+    "zgame_poker_betting_bet_v1.aleo",
+    "zgame_poker_round_check_v1.aleo",
+    "zgame_poker_round_call_v1.aleo",
+    "zgame_poker_round_fold_v1.aleo",
+];
 
 fn main() -> ExitCode {
     match run() {
@@ -22,11 +30,22 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let [output] = args.as_slice() else {
-        return Err("usage: deployment_programs <new-output-directory>".into());
+    let (output, action_auth_only) = match args.as_slice() {
+        [output] => (PathBuf::from(output), false),
+        [output, flag] if flag == "--action-auth-wrappers" => (PathBuf::from(output), true),
+        _ => {
+            return Err(
+                "usage: deployment_programs <new-output-directory> [--action-auth-wrappers]".into(),
+            );
+        }
     };
-    let output = PathBuf::from(output);
     let programs = canonical_program_artifacts().map_err(|error| error.to_string())?;
+    let deployment_order = programs
+        .iter()
+        .filter(|program| {
+            !action_auth_only || ACTION_AUTH_WRAPPERS.contains(&program.program_id.as_str())
+        })
+        .collect::<Vec<_>>();
     fs::create_dir(&output).map_err(|error| {
         format!(
             "create new program bundle directory {}: {error}",
@@ -44,7 +63,11 @@ fn run() -> Result<(), String> {
     let mut manifest = format!(
         "schema=3\nsource_format=aleo-instructions\nnetwork={}\ndeployment_order={}\nleo_package=.\nleo_skip={}\n",
         DEPLOYMENT_NETWORK,
-        programs.iter().map(|program| program.program_id.as_str()).collect::<Vec<_>>().join(","),
+        deployment_order
+            .iter()
+            .map(|program| program.program_id.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
         DEPLOY_HELPER_PROGRAM,
     );
     for program in &programs {
@@ -61,13 +84,21 @@ fn run() -> Result<(), String> {
     )?;
     write_new(
         &output.join("src/main.leo"),
-        leo_deploy_helper_source().as_bytes(),
+        leo_deploy_helper_source(&programs).as_bytes(),
     )?;
 
     println!("program_bundle={}", output.display());
-    for program in programs {
+    println!(
+        "deployment_scope={}",
+        if action_auth_only {
+            "action-auth-wrappers"
+        } else {
+            "full"
+        }
+    );
+    for program in deployment_order {
         println!(
-            "program={} digest={}",
+            "deploy_program={} digest={}",
             program.program_id,
             hex::encode(program.digest)
         );
@@ -138,24 +169,16 @@ fn snarkos_package_manifest(
     )
 }
 
-fn leo_deploy_helper_source() -> String {
+fn leo_deploy_helper_source(programs: &[aleo_deployment::CanonicalProgramArtifact; 15]) -> String {
+    let imports = programs
+        .iter()
+        .filter(|program| program.program_id != "zgame_poker_state_v1.aleo")
+        .map(|program| format!("import {};\n", program.program_id))
+        .collect::<String>();
     format!(
         concat!(
             "// Deployment-only helper. Always pass `--skip zgame_deploy_helper_v1`.\n",
-            "import zgame_poker_betting_core_v1.aleo;\n",
-            "import zgame_poker_betting_raise_v1.aleo;\n",
-            "import zgame_poker_betting_bet_v1.aleo;\n",
-            "import zgame_poker_betting_reveal_v1.aleo;\n",
-            "import zgame_poker_round_check_v1.aleo;\n",
-            "import zgame_poker_round_call_v1.aleo;\n",
-            "import zgame_poker_round_fold_v1.aleo;\n",
-            "import zgame_stl_toc_v1.aleo;\n",
-            "import zgame_stl_tot_v1.aleo;\n",
-            "import zgame_stl_nex_v1.aleo;\n",
-            "import zgame_stl_srd_v1.aleo;\n",
-            "import zgame_stl_srr_v1.aleo;\n",
-            "import zgame_stl_std_v1.aleo;\n",
-            "import zgame_stl_str_v1.aleo;\n\n",
+            "{}\n",
             "program {} {{\n",
             "    @noupgrade\n",
             "    constructor() {{}}\n\n",
@@ -164,7 +187,7 @@ fn leo_deploy_helper_source() -> String {
             "    }}\n",
             "}}\n"
         ),
-        DEPLOY_HELPER_PROGRAM
+        imports, DEPLOY_HELPER_PROGRAM
     )
 }
 

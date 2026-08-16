@@ -126,6 +126,7 @@ dependencies = [
  "aleo-varuna",
  "base64 0.22.1",
  "borsh",
+ "hex",
  "hmac 0.12.1",
  "rand 0.8.7",
  "rand_core 0.6.4",
