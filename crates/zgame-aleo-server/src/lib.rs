@@ -1202,8 +1202,16 @@ impl TableRecord {
         {
             return Err("durable player list differs from Aleo seat capacity".into());
         }
-        if value.players.iter().any(String::is_empty) {
+        let server_phase = matches!(&phase, TablePhase::Server(_));
+        if value.players.iter().any(String::is_empty) && !server_phase {
             return Err("durable player list contains an empty identity".into());
+        }
+        if let TablePhase::Server(state) = &phase {
+            for (index, address) in value.players.iter().enumerate() {
+                if address.is_empty() && state.seats[index].stack > 0 {
+                    return Err("durable server table has an empty funded seat".into());
+                }
+            }
         }
         match &value.chain {
             TableChainState::Mock => {}
@@ -1289,6 +1297,42 @@ fn migrate_legacy_server_table(table: &mut TableRecord) {
         table.deck = server.deck;
         table.phase = TablePhase::Server(server);
     }
+}
+
+/// A server-side hand has already resolved once a settlement record is paired
+/// with the next hand (or the state is terminal). At that point a seat whose
+/// stack is zero can no longer participate in a showdown or receive a payout.
+/// Keep the fixed seat index, but release its identity so it is represented as
+/// an open seat in snapshots and cannot occupy the lobby/table seat again.
+fn clear_settled_zero_stack_players(table: &mut TableRecord) -> bool {
+    let safe_to_clear = match &table.phase {
+        TablePhase::Server(state) => {
+            state.finished
+                || table
+                    .settlement
+                    .as_ref()
+                    .is_some_and(|settlement| settlement.hand_id.saturating_add(1) == state.hand_id)
+        }
+        _ => false,
+    };
+    if !safe_to_clear {
+        return false;
+    }
+    let TablePhase::Server(state) = &table.phase else {
+        return false;
+    };
+    let mut zero_stack = [false; server_holdem::SEATS];
+    for (index, seat) in state.seats.iter().enumerate() {
+        zero_stack[index] = seat.stack == 0;
+    }
+    let mut changed = false;
+    for (index, address) in table.players.iter_mut().enumerate() {
+        if zero_stack[index] && !address.is_empty() {
+            address.clear();
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn temporary_snapshot_path(path: &StdPath) -> PathBuf {
@@ -1489,6 +1533,7 @@ impl AppState {
         if config.gameplay_mode == GameplayMode::Server {
             for table in loaded_game.tables.values_mut() {
                 migrate_legacy_server_table(table);
+                clear_settled_zero_stack_players(table);
             }
         }
         let snapshot_writer = (config.gameplay_mode == GameplayMode::Server)
@@ -3152,6 +3197,7 @@ async fn leave_table(
         };
         if let Some(settlement) = settlement.as_ref() {
             record_settlement(&mut table, settlement.clone());
+            clear_settled_zero_stack_players(&mut table);
         }
         let leaves = prepare_leave_submissions(&mut table, state.settlement_execution.is_some());
         let leave = table
@@ -4611,6 +4657,7 @@ fn advance_expired_server_tables_once(state: &AppState, now: u64) -> Result<usiz
                             leave.error = None;
                         }
                     }
+                    clear_settled_zero_stack_players(&mut table);
                     table.pending_leave_mask = 0;
                     table.settlement = None;
                     table.deck = next_state.deck;
@@ -4621,31 +4668,40 @@ fn advance_expired_server_tables_once(state: &AppState, now: u64) -> Result<usiz
                     Some((table_id, None, leaves, table.clone()))
                 } else if value.finished {
                     if value.seats.iter().filter(|seat| seat.stack > 0).count() < 2 {
-                        continue;
-                    }
-                    if now < table.turn_started_at {
-                        continue;
-                    }
-                    let table_id = table.id.clone();
-                    let mask = table.pending_leave_mask;
-                    let (next_state, cashouts) = value
-                        .retire_after_hand(mask)
-                        .map_err(|error| error.to_string())?;
-                    for leave in &mut table.leaves {
-                        let index = usize::from(leave.seat);
-                        if leave.amount.is_none() && mask & (1u16 << index) != 0 {
-                            leave.amount = Some(cashouts[index]);
-                            leave.status = LeaveStatus::Ready;
-                            leave.error = None;
+                        let table_id = table.id.clone();
+                        if clear_settled_zero_stack_players(&mut table) {
+                            Some((table_id, None, Vec::new(), table.clone()))
+                        } else {
+                            None
                         }
+                    } else {
+                        if now < table.turn_started_at {
+                            continue;
+                        }
+                        let table_id = table.id.clone();
+                        let mask = table.pending_leave_mask;
+                        let (next_state, cashouts) = value
+                            .retire_after_hand(mask)
+                            .map_err(|error| error.to_string())?;
+                        for leave in &mut table.leaves {
+                            let index = usize::from(leave.seat);
+                            if leave.amount.is_none() && mask & (1u16 << index) != 0 {
+                                leave.amount = Some(cashouts[index]);
+                                leave.status = LeaveStatus::Ready;
+                                leave.error = None;
+                            }
+                        }
+                        table.pending_leave_mask = 0;
+                        table.deck = next_state.deck;
+                        table.phase = TablePhase::Server(next_state.clone());
+                        table.turn_started_at = now;
+                        clear_settled_zero_stack_players(&mut table);
+                        let leaves = prepare_leave_submissions(
+                            &mut table,
+                            state.settlement_execution.is_some(),
+                        );
+                        Some((table_id, None, leaves, table.clone()))
                     }
-                    table.pending_leave_mask = 0;
-                    table.deck = next_state.deck;
-                    table.phase = TablePhase::Server(next_state.clone());
-                    table.turn_started_at = now;
-                    let leaves =
-                        prepare_leave_submissions(&mut table, state.settlement_execution.is_some());
-                    Some((table_id, None, leaves, table.clone()))
                 } else {
                     if value.current_turn == server_holdem::NO_SEAT
                         || now
@@ -4656,7 +4712,11 @@ fn advance_expired_server_tables_once(state: &AppState, now: u64) -> Result<usiz
                         continue;
                     }
                     let current_turn = value.current_turn;
-                    let Some(timeout_actor) = table.players.get(usize::from(current_turn)).cloned()
+                    let Some(timeout_actor) = table
+                        .players
+                        .get(usize::from(current_turn))
+                        .filter(|address| !address.is_empty())
+                        .cloned()
                     else {
                         tracing::error!(table_id = %table.id, current_turn, "server table current turn escapes its players");
                         continue;
@@ -5003,6 +5063,7 @@ fn apply_server_action_to_table(
     let expected_actor = table
         .players
         .get(usize::from(current_turn))
+        .filter(|address| !address.is_empty())
         .ok_or_else(|| ApiError::internal("current turn escapes the table seats"))?;
     if expected_actor != actor {
         return Err(ApiError::conflict(
@@ -5036,6 +5097,7 @@ fn apply_server_action_to_table(
     table.last_job = None;
     if let Some(value) = &settlement {
         record_settlement(table, value.clone());
+        clear_settled_zero_stack_players(table);
     }
     let response = table_response_for(table, viewer)?;
     Ok((job_id, relation, settlement, response))
@@ -5053,6 +5115,16 @@ fn prepare_leave_submissions(
         .iter_mut()
         .filter_map(|leave| {
             if leave.status == LeaveStatus::Ready {
+                if leave.amount == Some(0) {
+                    // A zero-stack departure has nothing to transfer. Mark
+                    // it locally complete and never spend an Aleo execution
+                    // on a zero-value leave receipt.
+                    leave.status = LeaveStatus::Confirmed;
+                    return None;
+                }
+                if leave.amount.is_none() {
+                    return None;
+                }
                 leave.status = LeaveStatus::Pending;
                 Some(leave.clone())
             } else {
@@ -5800,7 +5872,11 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             current_turn: if state.current_turn == server_holdem::NO_SEAT {
                 None
             } else {
-                table.players.get(usize::from(state.current_turn)).cloned()
+                table
+                    .players
+                    .get(usize::from(state.current_turn))
+                    .filter(|address| !address.is_empty())
+                    .cloned()
             },
             current_bet: state.current_bet,
             min_raise: state.min_raise,
@@ -7600,6 +7676,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(settlement.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn settled_zero_stack_server_seat_is_released_without_a_leave_proof() {
+        let state = server_holdem::ServerHoldemState::new(
+            std::array::from_fn(|index| index as u8),
+            [0, 100, 100],
+            2,
+            0,
+        )
+        .unwrap();
+        let mut table = TableRecord {
+            id: "zero-stack-seat".into(),
+            lobby_slot: Some(1),
+            players: vec!["mock:alice".into(), "mock:bob".into(), "mock:carol".into()],
+            buy_in: server_holdem::DEFAULT_BUY_IN,
+            phase: TablePhase::Server(state),
+            deck: std::array::from_fn(|index| index as u8),
+            last_job: None,
+            settlement: Some(SettlementRecord {
+                hand_id: 1,
+                winner_mask: 0b110,
+                gross_pot: 300,
+                payouts: [0, 150, 150, 0, 0, 0, 0, 0, 0],
+                status: SettlementStatus::Pending,
+                transaction_id: None,
+                error: None,
+            }),
+            settlement_history: Vec::new(),
+            pending_leave_mask: 0,
+            leaves: Vec::new(),
+            turn_started_at: unix_seconds(),
+            chain: TableChainState::Mock,
+        };
+
+        assert!(clear_settled_zero_stack_players(&mut table));
+        assert_eq!(table.players, vec!["", "mock:bob", "mock:carol"]);
+        let response = table_response(&table).unwrap();
+        assert_eq!(response.seats[0].address, "");
+        assert_eq!(response.seats[0].stack, 0);
     }
 
     #[test]
