@@ -652,6 +652,13 @@ impl ServerGameStore {
         self.tables.read().ok()?.get(table_id).cloned()
     }
 
+    fn table_refs(&self) -> Result<Vec<Arc<Mutex<TableRecord>>>, ApiError> {
+        self.tables
+            .read()
+            .map_err(|_| ApiError::unavailable("server table map lock is poisoned"))
+            .map(|tables| tables.values().cloned().collect())
+    }
+
     fn insert_table(&self, table: TableRecord) -> Result<(), ApiError> {
         let id = table.id.clone();
         let mut tables = self
@@ -2342,7 +2349,7 @@ pub fn router(config: &ServerConfig) -> Result<Router, ServerError> {
         .route("/api/aleo/auth/me", get(current_session))
         .route("/api/aleo/relations", get(list_relations))
         .route("/api/aleo/proving", get(proving_status))
-        .route("/api/aleo/tables", post(create_table))
+        .route("/api/aleo/tables", get(list_tables).post(create_table))
         .route("/api/aleo/tables/:table_id", get(get_table))
         .route(
             "/api/aleo/tables/:table_id/creation",
@@ -2581,6 +2588,46 @@ struct JobResponse {
     error: Option<String>,
     transaction_id: Option<String>,
     finalized_block_height: Option<u32>,
+}
+
+/// Lobby payload intentionally contains the same public table shape as a
+/// direct table lookup: it exposes only public seat/chip state, never hole
+/// cards or the server's shuffled deck.
+async fn list_tables(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<TableResponse>>, ApiError> {
+    authorize_headers(&state, &headers)?;
+    let mut tables = if let Some(server) = &state.server_game {
+        server
+            .table_refs()?
+            .into_iter()
+            .map(|table_ref| {
+                let table = table_ref
+                    .lock()
+                    .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+                Ok((table.turn_started_at, table_response(&table)?))
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?
+    } else {
+        let game = state
+            .game
+            .lock()
+            .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?;
+        game.tables
+            .values()
+            .map(|table| Ok((table.turn_started_at, table_response(table)?)))
+            .collect::<Result<Vec<_>, ApiError>>()?
+    };
+    // `turn_started_at` changes on every action, so the active or newest
+    // tables appear first in the lobby without storing another index.
+    tables.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.id.cmp(&right.1.id))
+    });
+    Ok(Json(tables.into_iter().map(|(_, table)| table).collect()))
 }
 
 async fn create_table(
@@ -5860,6 +5907,58 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("local receipts, not proof jobs")
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_lobby_lists_created_server_tables() {
+        let app = router(&config()).unwrap();
+        let token = mock_session_token_for(&app, "mock:alice").await;
+        let mut created_ids = Vec::new();
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/aleo/tables")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"players":[]}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let table: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            created_ids.push(table["id"].as_str().unwrap().to_owned());
+        }
+
+        let response = app
+            .oneshot(
+                Request::get("/api/aleo/tables")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let tables: Vec<serde_json::Value> =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().all(|table| {
+            table["phase"] == "betting"
+                && table["chain_status"] == "mock"
+                && table["seats"]
+                    .as_array()
+                    .is_some_and(|seats| seats.len() == 3)
+        }));
+        assert!(
+            created_ids
+                .iter()
+                .all(|id| tables.iter().any(|table| table["id"] == *id))
         );
     }
 

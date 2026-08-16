@@ -68,6 +68,12 @@ path. With a `ZGAME_ALEO_DATA_DIR`, server mode uses atomic snapshot replacement
 without a disk `fsync` on every action for lower latency; set
 `ZGAME_ALEO_SYNC_PERSIST=1` when strict per-action durability is required.
 
+`GET /api/aleo/tables` is the authenticated poker-lobby feed. It returns every
+table created and retained by this server, ordered by current activity, using
+the same public response shape as a direct table lookup. Set
+`ZGAME_ALEO_DATA_DIR` in production so the lobby survives a backend restart;
+the API never publishes deck order or hole cards.
+
 The public product surfaces are split by responsibility:
 
 - `aleo-mental-poker` is the shared Aleo-native BLS12-377 browser/service
