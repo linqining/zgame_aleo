@@ -513,6 +513,11 @@ impl GameStore {
                     ServerError::GameStore(format!("decode {}: {error}", path.display()))
                 })?
                 .into_current(),
+            4 => DurableGameSnapshotV4::try_from_slice(&bytes)
+                .map_err(|error| {
+                    ServerError::GameStore(format!("decode {}: {error}", path.display()))
+                })?
+                .into_current(),
             2 => DurableGameSnapshotV2::try_from_slice(&bytes)
                 .map_err(|error| {
                     ServerError::GameStore(format!("decode {}: {error}", path.display()))
@@ -792,6 +797,9 @@ enum TablePhase {
 #[derive(Clone)]
 struct TableRecord {
     id: String,
+    /// Stable lobby position. Legacy tables have no slot and are never shown
+    /// in the six-table lobby.
+    lobby_slot: Option<u8>,
     players: Vec<String>,
     buy_in: u64,
     phase: TablePhase,
@@ -871,7 +879,8 @@ struct AleoCallResponse {
     inputs: Vec<String>,
 }
 
-const GAME_SNAPSHOT_SCHEMA_VERSION: u16 = 4;
+const GAME_SNAPSHOT_SCHEMA_VERSION: u16 = 5;
+const SERVER_HAND_INTERMISSION_SECONDS: u64 = 10;
 
 #[derive(BorshSerialize, BorshDeserialize)]
 struct DurableGameSnapshot {
@@ -886,6 +895,44 @@ struct DurableGameSnapshotV3 {
     schema_version: u16,
     nonce: u64,
     tables: Vec<DurableTableRecordV3>,
+}
+
+/// Snapshot layout used before fixed lobby slots were persisted.
+#[derive(BorshDeserialize)]
+struct DurableGameSnapshotV4 {
+    schema_version: u16,
+    nonce: u64,
+    tables: Vec<DurableTableRecordV4>,
+}
+
+impl DurableGameSnapshotV4 {
+    fn into_current(self) -> DurableGameSnapshot {
+        debug_assert_eq!(self.schema_version, 4);
+        DurableGameSnapshot {
+            schema_version: GAME_SNAPSHOT_SCHEMA_VERSION,
+            nonce: self.nonce,
+            tables: self
+                .tables
+                .into_iter()
+                .map(|table| DurableTableRecord {
+                    id: table.id,
+                    players: table.players,
+                    phase_kind: table.phase_kind,
+                    phase_bytes: table.phase_bytes,
+                    deck: table.deck,
+                    last_job: table.last_job,
+                    settlement: table.settlement,
+                    settlement_history: table.settlement_history,
+                    pending_leave_mask: table.pending_leave_mask,
+                    leaves: table.leaves,
+                    turn_started_at: table.turn_started_at,
+                    chain: table.chain,
+                    buy_in: table.buy_in,
+                    lobby_slot: None,
+                })
+                .collect(),
+        }
+    }
 }
 
 impl DurableGameSnapshotV3 {
@@ -911,6 +958,7 @@ impl DurableGameSnapshotV3 {
                     turn_started_at: table.turn_started_at,
                     chain: table.chain,
                     buy_in: table.buy_in,
+                    lobby_slot: None,
                 })
                 .collect(),
         }
@@ -948,6 +996,7 @@ impl DurableGameSnapshotV2 {
                     turn_started_at: table.turn_started_at,
                     chain: table.chain,
                     buy_in: server_holdem::DEFAULT_BUY_IN,
+                    lobby_slot: None,
                 })
                 .collect(),
         }
@@ -986,6 +1035,7 @@ impl DurableGameSnapshotV1 {
                     turn_started_at: unix_seconds(),
                     chain: table.chain,
                     buy_in: server_holdem::DEFAULT_BUY_IN,
+                    lobby_slot: None,
                 })
                 .collect(),
         }
@@ -1007,6 +1057,7 @@ struct DurableTableRecord {
     turn_started_at: u64,
     chain: TableChainState,
     buy_in: u64,
+    lobby_slot: Option<u8>,
 }
 
 #[derive(BorshDeserialize)]
@@ -1018,6 +1069,23 @@ struct DurableTableRecordV3 {
     deck: [u8; aleo_varuna::DECK_SIZE],
     last_job: Option<String>,
     settlement: Option<SettlementRecord>,
+    turn_started_at: u64,
+    chain: TableChainState,
+    buy_in: u64,
+}
+
+#[derive(BorshDeserialize)]
+struct DurableTableRecordV4 {
+    id: String,
+    players: Vec<String>,
+    phase_kind: u8,
+    phase_bytes: Vec<u8>,
+    deck: [u8; aleo_varuna::DECK_SIZE],
+    last_job: Option<String>,
+    settlement: Option<SettlementRecord>,
+    settlement_history: Vec<SettlementRecord>,
+    pending_leave_mask: u16,
+    leaves: Vec<LeaveRecord>,
     turn_started_at: u64,
     chain: TableChainState,
     buy_in: u64,
@@ -1074,6 +1142,7 @@ impl TableRecord {
             turn_started_at: self.turn_started_at,
             chain: self.chain.clone(),
             buy_in: self.buy_in,
+            lobby_slot: self.lobby_slot,
         })
     }
 
@@ -1170,6 +1239,7 @@ impl TableRecord {
         }
         Ok(Self {
             id: value.id,
+            lobby_slot: value.lobby_slot,
             players: value.players,
             buy_in: value.buy_in,
             phase,
@@ -2655,6 +2725,9 @@ async fn proving_status(
 struct CreateTableRequest {
     #[serde(default)]
     players: Vec<String>,
+    /// Optional stable lobby position. Legacy callers may omit it; such
+    /// tables remain addressable but are excluded from the fixed lobby.
+    lobby_slot: Option<u8>,
     /// Uniform starting stack for each seat.  A future custody adapter may
     /// replace this with per-player funding records; the game engine itself
     /// only consumes the validated amount.
@@ -2694,6 +2767,7 @@ struct SeatResponse {
 #[derive(Debug, Serialize)]
 struct TableResponse {
     id: String,
+    lobby_slot: Option<u8>,
     phase: &'static str,
     hand_id: u32,
     call_seq: u32,
@@ -2718,6 +2792,9 @@ struct TableResponse {
     /// Unix time at which the current betting turn began. It is public only
     /// so browsers can render the server-side timeout countdown consistently.
     turn_started_at: u64,
+    /// Terminal hands expose their next-hand admission deadline separately
+    /// so clients can show the leave/next-hand intermission countdown.
+    next_hand_at: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2841,6 +2918,37 @@ async fn create_table(
     }
     let buy_in = request.buy_in.unwrap_or(server_holdem::DEFAULT_BUY_IN);
     server_holdem::validate_buy_in(buy_in).map_err(ApiError::bad_request)?;
+    if let Some(slot) = request.lobby_slot {
+        if !(1..=6).contains(&slot) {
+            return Err(ApiError::bad_request("lobby_slot must be between 1 and 6"));
+        }
+        let existing = if let Some(server) = &state.server_game {
+            server
+                .table_refs()
+                .map_err(|error| ApiError::unavailable(error.message))?
+                .into_iter()
+                .filter_map(|table| {
+                    table
+                        .lock()
+                        .ok()
+                        .map(|table| table.lobby_slot == Some(slot))
+                })
+                .any(|occupied| occupied)
+        } else {
+            state
+                .game
+                .lock()
+                .map_err(|_| ApiError::unavailable("game state lock is poisoned"))?
+                .tables
+                .values()
+                .any(|table| table.lobby_slot == Some(slot))
+        };
+        if existing {
+            return Err(ApiError::conflict(
+                "that fixed lobby table is already occupied",
+            ));
+        }
+    }
     let nonce = if let Some(server) = &state.server_game {
         server.next_nonce()
     } else {
@@ -2878,6 +2986,7 @@ async fn create_table(
     };
     let record = TableRecord {
         id: id.clone(),
+        lobby_slot: request.lobby_slot,
         players,
         buy_in,
         phase,
@@ -2977,6 +3086,10 @@ async fn leave_table(
                 ));
             }
         };
+        let in_intermission =
+            table.settlement.as_ref().is_some_and(|settlement| {
+                settlement.hand_id.saturating_add(1) == server_state.hand_id
+            }) && table.turn_started_at > unix_seconds();
         table.pending_leave_mask |= 1u16 << seat;
         table.leaves.push(LeaveRecord {
             seat: seat as u8,
@@ -2987,9 +3100,35 @@ async fn leave_table(
             transaction_id: None,
             error: None,
         });
-        let transition = if server_state.finished {
+        let transition = if in_intermission {
+            // The next hand is already dealt locally, but its blinds remain
+            // provisional until the admission deadline. Keep the state still
+            // so a player can leave during the intermission without folding
+            // the new hand or waiting for the Aleo executor.
             server_holdem::ServerTransition {
                 state: server_state,
+                settlement: None,
+            }
+        } else if server_state.finished {
+            // A terminal hand remains visible during the intermission. A
+            // player leaving in this window can cash out immediately without
+            // admitting the next hand or blocking the HTTP response on Aleo.
+            let mut terminal = server_state;
+            let seat_state = terminal.seats[seat];
+            if seat_state.stack > 0 {
+                if let Some(leave) = table
+                    .leaves
+                    .iter_mut()
+                    .find(|leave| usize::from(leave.seat) == seat)
+                {
+                    leave.amount = Some(seat_state.stack);
+                    leave.status = LeaveStatus::Ready;
+                }
+                terminal.seats[seat].stack = 0;
+                terminal.seats[seat].folded = true;
+            }
+            server_holdem::ServerTransition {
+                state: terminal,
                 settlement: None,
             }
         } else {
@@ -2998,13 +3137,19 @@ async fn leave_table(
                 .map_err(ApiError::internal)?
         };
         let settlement = transition.settlement.as_ref().map(server_settlement_record);
-        let mut next_state = transition.state;
-        if settlement.is_some() || next_state.finished {
-            finalize_pending_leaves(&mut table, &mut next_state)?;
-        }
+        let next_state = transition.state;
         table.deck = next_state.deck;
+        let next_state_finished = next_state.finished;
         table.phase = TablePhase::Server(next_state);
-        table.turn_started_at = unix_seconds();
+        table.turn_started_at = if in_intermission {
+            table.turn_started_at
+        } else if settlement.is_some() {
+            unix_seconds().saturating_add(SERVER_HAND_INTERMISSION_SECONDS)
+        } else if !next_state_finished {
+            unix_seconds()
+        } else {
+            table.turn_started_at
+        };
         if let Some(settlement) = settlement.as_ref() {
             record_settlement(&mut table, settlement.clone());
         }
@@ -4439,46 +4584,106 @@ fn advance_expired_server_tables_once(state: &AppState, now: u64) -> Result<usiz
             if !matches!(
                 &table.chain,
                 TableChainState::Mock | TableChainState::Confirmed { .. }
-            ) || now
-                < table
-                    .turn_started_at
-                    .saturating_add(state.server_turn_timeout_seconds)
-            {
+            ) {
                 None
-            } else {
-                let current_turn = match &table.phase {
-                    TablePhase::Server(value)
-                        if !value.finished && value.current_turn != server_holdem::NO_SEAT =>
-                    {
-                        value.current_turn
+            } else if let TablePhase::Server(value) = &table.phase {
+                let hand_intermission = table.settlement.as_ref().is_some_and(|settlement| {
+                    settlement.hand_id.saturating_add(1) == value.hand_id
+                });
+                if hand_intermission {
+                    if now < table.turn_started_at {
+                        continue;
                     }
-                    _ => continue,
-                };
-                let Some(timeout_actor) = table.players.get(usize::from(current_turn)).cloned()
-                else {
-                    tracing::error!(table_id = %table.id, current_turn, "server table current turn escapes its players");
-                    continue;
-                };
-                let table_id = table.id.clone();
-                let request = ActionRequest {
-                    kind: "fold".into(),
-                    amount: None,
-                };
-                let nonce = server.next_nonce();
-                let result = apply_server_action_to_table(
-                    &mut table,
-                    &table_id,
-                    &timeout_actor,
-                    None,
-                    server_holdem::ServerAction::Fold,
-                    &request,
-                    nonce,
-                    now,
-                )
-                .map_err(|error| error.message)?;
-                let leaves =
-                    prepare_leave_submissions(&mut table, state.settlement_execution.is_some());
-                Some((table_id, result.2, leaves, table.clone()))
+                    let table_id = table.id.clone();
+                    let mask = table.pending_leave_mask;
+                    let (next_state, cashouts) = if mask == 0 {
+                        (value.clone(), [0u64; server_holdem::SEATS])
+                    } else {
+                        value
+                            .retire_after_hand(mask)
+                            .map_err(|error| error.to_string())?
+                    };
+                    for leave in &mut table.leaves {
+                        let index = usize::from(leave.seat);
+                        if leave.amount.is_none() && mask & (1u16 << index) != 0 {
+                            leave.amount = Some(cashouts[index]);
+                            leave.status = LeaveStatus::Ready;
+                            leave.error = None;
+                        }
+                    }
+                    table.pending_leave_mask = 0;
+                    table.settlement = None;
+                    table.deck = next_state.deck;
+                    table.phase = TablePhase::Server(next_state);
+                    table.turn_started_at = now;
+                    let leaves =
+                        prepare_leave_submissions(&mut table, state.settlement_execution.is_some());
+                    Some((table_id, None, leaves, table.clone()))
+                } else if value.finished {
+                    if value.seats.iter().filter(|seat| seat.stack > 0).count() < 2 {
+                        continue;
+                    }
+                    if now < table.turn_started_at {
+                        continue;
+                    }
+                    let table_id = table.id.clone();
+                    let mask = table.pending_leave_mask;
+                    let (next_state, cashouts) = value
+                        .retire_after_hand(mask)
+                        .map_err(|error| error.to_string())?;
+                    for leave in &mut table.leaves {
+                        let index = usize::from(leave.seat);
+                        if leave.amount.is_none() && mask & (1u16 << index) != 0 {
+                            leave.amount = Some(cashouts[index]);
+                            leave.status = LeaveStatus::Ready;
+                            leave.error = None;
+                        }
+                    }
+                    table.pending_leave_mask = 0;
+                    table.deck = next_state.deck;
+                    table.phase = TablePhase::Server(next_state.clone());
+                    table.turn_started_at = now;
+                    let leaves =
+                        prepare_leave_submissions(&mut table, state.settlement_execution.is_some());
+                    Some((table_id, None, leaves, table.clone()))
+                } else {
+                    if value.current_turn == server_holdem::NO_SEAT
+                        || now
+                            < table
+                                .turn_started_at
+                                .saturating_add(state.server_turn_timeout_seconds)
+                    {
+                        continue;
+                    }
+                    let current_turn = value.current_turn;
+                    let Some(timeout_actor) = table.players.get(usize::from(current_turn)).cloned()
+                    else {
+                        tracing::error!(table_id = %table.id, current_turn, "server table current turn escapes its players");
+                        continue;
+                    };
+                    let table_id = table.id.clone();
+                    let request = ActionRequest {
+                        kind: "fold".into(),
+                        amount: None,
+                    };
+                    let nonce = server.next_nonce();
+                    let result = apply_server_action_to_table(
+                        &mut table,
+                        &table_id,
+                        &timeout_actor,
+                        None,
+                        server_holdem::ServerAction::Fold,
+                        &request,
+                        nonce,
+                        now,
+                    )
+                    .map_err(|error| error.message)?;
+                    let leaves =
+                        prepare_leave_submissions(&mut table, state.settlement_execution.is_some());
+                    Some((table_id, result.2, leaves, table.clone()))
+                }
+            } else {
+                continue;
             }
         };
         let Some((table_id, settlement, leaves, snapshot)) = transition else {
@@ -4786,6 +4991,14 @@ fn apply_server_action_to_table(
             "table does not have a server-side Hold'em state",
         ));
     };
+    if table
+        .settlement
+        .as_ref()
+        .is_some_and(|settlement| settlement.hand_id.saturating_add(1) == server_state.hand_id)
+        && table.turn_started_at > now
+    {
+        return Err(ApiError::conflict("the next hand is not open yet"));
+    }
     let current_turn = server_state.current_turn;
     let expected_actor = table
         .players
@@ -4807,13 +5020,16 @@ fn apply_server_action_to_table(
         &request.amount.unwrap_or_default().to_le_bytes(),
     ]));
     let settlement = transition.settlement.as_ref().map(server_settlement_record);
-    let mut next_state = transition.state;
-    if settlement.is_some() {
-        finalize_pending_leaves(table, &mut next_state)?;
-    }
+    let next_state = transition.state;
+    // Keep the terminal hand visible during a short intermission. Pending
+    // departures are settled when the next hand is admitted by the watchdog.
     table.deck = next_state.deck;
     table.phase = TablePhase::Server(next_state);
-    table.turn_started_at = now;
+    table.turn_started_at = if settlement.is_some() {
+        now.saturating_add(SERVER_HAND_INTERMISSION_SECONDS)
+    } else {
+        now
+    };
     // Server actions do not have an asynchronously progressing proof job.
     // Keep the proof-mode field empty so a restored UI can never resume
     // coordinator polling for a local action receipt.
@@ -4823,28 +5039,6 @@ fn apply_server_action_to_table(
     }
     let response = table_response_for(table, viewer)?;
     Ok((job_id, relation, settlement, response))
-}
-
-fn finalize_pending_leaves(
-    table: &mut TableRecord,
-    state: &mut server_holdem::ServerHoldemState,
-) -> Result<(), ApiError> {
-    let mask = table.pending_leave_mask;
-    if mask == 0 {
-        return Ok(());
-    }
-    let (next, cashouts) = state.retire_after_hand(mask).map_err(ApiError::internal)?;
-    for leave in &mut table.leaves {
-        let index = usize::from(leave.seat);
-        if leave.amount.is_none() && mask & (1u16 << index) != 0 {
-            leave.amount = Some(cashouts[index]);
-            leave.status = LeaveStatus::Ready;
-            leave.error = None;
-        }
-    }
-    table.pending_leave_mask = 0;
-    *state = next;
-    Ok(())
 }
 
 fn prepare_leave_submissions(
@@ -5594,6 +5788,7 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
     match &table.phase {
         TablePhase::Server(state) => Ok(TableResponse {
             id: table.id.clone(),
+            lobby_slot: table.lobby_slot,
             phase: if state.finished {
                 "terminal"
             } else {
@@ -5652,6 +5847,13 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             settlement: table.settlement.clone(),
             leaves: table.leaves.clone(),
             turn_started_at: table.turn_started_at,
+            next_hand_at: (table.turn_started_at > unix_seconds()
+                && ((state.finished
+                    && state.seats.iter().filter(|seat| seat.stack > 0).count() >= 2)
+                    || table.settlement.as_ref().is_some_and(|settlement| {
+                        settlement.hand_id.saturating_add(1) == state.hand_id
+                    })))
+            .then_some(table.turn_started_at),
         }),
         TablePhase::Betting(state) => {
             let current_turn = table
@@ -5693,6 +5895,7 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             };
             Ok(TableResponse {
                 id: table.id.clone(),
+                lobby_slot: table.lobby_slot,
                 phase: "betting",
                 hand_id: state.global.hand_id,
                 call_seq: state.global.call_seq,
@@ -5717,10 +5920,12 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
                 settlement: table.settlement.clone(),
                 leaves: table.leaves.clone(),
                 turn_started_at: table.turn_started_at,
+                next_hand_at: None,
             })
         }
         TablePhase::Reveal(state) => Ok(TableResponse {
             id: table.id.clone(),
+            lobby_slot: table.lobby_slot,
             phase: "reveal",
             hand_id: state.global.hand_id,
             call_seq: state.global.call_seq,
@@ -5760,9 +5965,11 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             settlement: table.settlement.clone(),
             leaves: table.leaves.clone(),
             turn_started_at: table.turn_started_at,
+            next_hand_at: None,
         }),
         TablePhase::Ready(state) => Ok(TableResponse {
             id: table.id.clone(),
+            lobby_slot: table.lobby_slot,
             phase: "showdown_ready",
             hand_id: state.global.hand_id,
             call_seq: state.global.call_seq,
@@ -5781,9 +5988,11 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             settlement: table.settlement.clone(),
             leaves: table.leaves.clone(),
             turn_started_at: table.turn_started_at,
+            next_hand_at: None,
         }),
         TablePhase::Terminal(state) => Ok(TableResponse {
             id: table.id.clone(),
+            lobby_slot: table.lobby_slot,
             phase: "terminal",
             hand_id: state.global.hand_id,
             call_seq: state.global.call_seq,
@@ -5802,6 +6011,7 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             settlement: table.settlement.clone(),
             leaves: table.leaves.clone(),
             turn_started_at: table.turn_started_at,
+            next_hand_at: None,
         }),
     }
 }
@@ -6608,6 +6818,7 @@ mod tests {
             id.clone(),
             TableRecord {
                 id: id.clone(),
+                lobby_slot: None,
                 players: players.clone(),
                 buy_in: server_holdem::DEFAULT_BUY_IN,
                 phase: TablePhase::Betting(betting),
@@ -6652,6 +6863,7 @@ mod tests {
             server
                 .insert_table(TableRecord {
                     id: id.clone(),
+                    lobby_slot: None,
                     players: players.clone(),
                     buy_in: server_holdem::DEFAULT_BUY_IN,
                     phase: TablePhase::Betting(betting),
@@ -6724,6 +6936,7 @@ mod tests {
 
         let table = TableRecord {
             id: field_hex(state.global.table_id).unwrap(),
+            lobby_slot: None,
             players,
             buy_in: server_holdem::DEFAULT_BUY_IN,
             phase: TablePhase::Betting(state),
@@ -6796,6 +7009,7 @@ mod tests {
             .state;
         let table = TableRecord {
             id: "private-cards-table".into(),
+            lobby_slot: None,
             players,
             buy_in: server_holdem::DEFAULT_BUY_IN,
             phase: TablePhase::Server(flop),
@@ -6977,6 +7191,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fixed_lobby_slot_rejects_duplicates_and_ignores_legacy_tables() {
+        let app = router(&config()).unwrap();
+        let token = mock_session_token_for(&app, "mock:alice").await;
+        let legacy = app
+            .clone()
+            .oneshot(
+                Request::post("/api/aleo/tables")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"players":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::OK);
+
+        let slotted = app
+            .clone()
+            .oneshot(
+                Request::post("/api/aleo/tables")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"players":[],"lobby_slot":3}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slotted.status(), StatusCode::OK);
+        let slotted_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(slotted.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(slotted_body["lobby_slot"], 3);
+
+        let duplicate = app
+            .oneshot(
+                Request::post("/api/aleo/tables")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"players":[],"lobby_slot":3}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn server_action_fast_path_advances_without_a_wallet_signature() {
         let app = router(&config()).unwrap();
         let token = mock_session_token_for(&app, "mock:alice").await;
@@ -7053,9 +7314,10 @@ mod tests {
         let mut action_receipt = String::new();
 
         // Folding is intentionally cheap but still exercises authentication,
-        // table locking, persistence scheduling and next-hand creation. It
-        // must never queue a Varuna job or contact Aleo RPC.
-        for _ in 0..48 {
+        // table locking and persistence scheduling. A completed hand now has
+        // a real admission intermission, so one action is enough to verify
+        // that no Varuna job or Aleo RPC request is created.
+        for _ in 0..1 {
             let result =
                 submit_mock_action(&app, &tokens[actor.as_str()], &table_id, &actor, "fold").await;
             assert_eq!(result["status"], "finalized");
@@ -7140,6 +7402,7 @@ mod tests {
         server
             .insert_table(TableRecord {
                 id: table_id.clone(),
+                lobby_slot: None,
                 players: players.clone(),
                 buy_in: server_holdem::DEFAULT_BUY_IN,
                 phase: TablePhase::Betting(betting),
@@ -7200,6 +7463,7 @@ mod tests {
         server
             .insert_table(TableRecord {
                 id: table_id.clone(),
+                lobby_slot: None,
                 players,
                 buy_in: server_holdem::DEFAULT_BUY_IN,
                 phase: TablePhase::Server(hold_em),
@@ -7224,6 +7488,76 @@ mod tests {
         assert!(advanced.seats[0].folded);
         assert_eq!(advanced.current_turn, 1);
         assert_eq!(table.turn_started_at, 120);
+    }
+
+    #[test]
+    fn completed_hand_holds_next_hand_until_intermission_deadline() {
+        let now = unix_seconds();
+        let deadline = now.saturating_add(SERVER_HAND_INTERMISSION_SECONDS);
+        let players = vec!["mock:alice".into(), "mock:bob".into(), "mock:carol".into()];
+        let mut table = TableRecord {
+            id: "intermission-table".into(),
+            lobby_slot: Some(1),
+            players,
+            buy_in: server_holdem::DEFAULT_BUY_IN,
+            phase: TablePhase::Server(
+                server_holdem::ServerHoldemState::new(
+                    std::array::from_fn(|index| index as u8),
+                    [server_holdem::DEFAULT_BUY_IN; server_holdem::SEATS],
+                    2,
+                    0,
+                )
+                .unwrap(),
+            ),
+            deck: std::array::from_fn(|index| index as u8),
+            last_job: None,
+            settlement: Some(SettlementRecord {
+                hand_id: 1,
+                winner_mask: 1,
+                gross_pot: 300,
+                payouts: [300, 0, 0, 0, 0, 0, 0, 0, 0],
+                status: SettlementStatus::Confirmed,
+                transaction_id: Some("mock-settlement".into()),
+                error: None,
+            }),
+            settlement_history: Vec::new(),
+            pending_leave_mask: 0,
+            leaves: Vec::new(),
+            turn_started_at: deadline,
+            chain: TableChainState::Mock,
+        };
+        let view = table_response(&table).unwrap();
+        assert_eq!(view.hand_id, 2);
+        assert_eq!(view.next_hand_at, Some(deadline));
+        let request = ActionRequest {
+            kind: "check".into(),
+            amount: None,
+        };
+        assert!(
+            apply_server_action_to_table(
+                &mut table,
+                "intermission-table",
+                "mock:alice",
+                Some("mock:alice"),
+                server_holdem::ServerAction::Check,
+                &request,
+                0,
+                now.saturating_add(1),
+            )
+            .is_err()
+        );
+
+        let state = AppState::new(&config()).unwrap();
+        let server = state.server_game.clone().unwrap();
+        server.insert_table(table).unwrap();
+        assert_eq!(
+            advance_expired_server_tables_once(&state, deadline).unwrap(),
+            1
+        );
+        let table = server.table("intermission-table").unwrap();
+        let table = table.lock().unwrap();
+        assert!(table.settlement.is_none());
+        assert!(table_response(&table).unwrap().next_hand_at.is_none());
     }
 
     #[tokio::test]

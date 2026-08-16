@@ -14,7 +14,9 @@ pub const NO_CARD: u8 = u8::MAX;
 pub const NO_SEAT: u8 = u8::MAX;
 pub const SMALL_BLIND: u64 = 5;
 pub const BIG_BLIND: u64 = 10;
-pub const DEFAULT_BUY_IN: u64 = 100;
+pub const CHIPS_PER_ALEO: u64 = 1_000;
+pub const DEFAULT_BUY_IN_ALEO: u64 = 1;
+pub const DEFAULT_BUY_IN: u64 = CHIPS_PER_ALEO * DEFAULT_BUY_IN_ALEO;
 
 /// Validate the table buy-in using the same minimum-chip rule as the
 /// reference texas_poker contract.  The server keeps the value in the local
