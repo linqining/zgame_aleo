@@ -17,9 +17,11 @@ aleo-service = { path = "../aleo-service" }
 aleo-varuna = { path = "../aleo-varuna" }
 axum.workspace = true
 borsh.workspace = true
+futures-util = "0.3"
 hex.workspace = true
 rand.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 snarkvm-console.workspace = true
 tokio.workspace = true

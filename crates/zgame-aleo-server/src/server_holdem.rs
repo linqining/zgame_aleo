@@ -93,11 +93,19 @@ impl ServerHoldemState {
         if stacks.iter().filter(|stack| **stack > 0).count() < 2 {
             return Err("at least two players must have chips".into());
         }
+        let mut button = button % SEATS as u8;
+        if stacks[usize::from(button)] == 0 {
+            button = (1..=SEATS)
+                .map(|offset| (usize::from(button) + offset) % SEATS)
+                .find(|seat| stacks[*seat] > 0)
+                .ok_or_else(|| "at least two players must have chips".to_owned())?
+                as u8;
+        }
         let mut state = Self {
             hand_id,
             call_seq: 0,
             street: 2,
-            button: button % SEATS as u8,
+            button,
             current_turn: NO_SEAT,
             current_bet: BIG_BLIND,
             min_raise: BIG_BLIND,
@@ -192,12 +200,13 @@ impl ServerHoldemState {
         if self.current_bet == 0 && seat.stack > 0 {
             actions.push("bet");
         }
-        if self.current_bet > 0 {
+        let action_is_open = self.acted_mask & (1u16 << self.current_turn) == 0;
+        if self.current_bet > 0 && action_is_open {
             let all_in_target = seat.bet.saturating_add(seat.stack);
-            if all_in_target > self.current_bet
-                && (all_in_target >= self.current_bet.saturating_add(self.min_raise)
-                    || all_in_target == self.current_bet.saturating_add(seat.stack))
-            {
+            // The target commits the full remaining stack. Any target above
+            // the current bet is therefore a legal full or short all-in raise
+            // while betting is still open for this seat.
+            if all_in_target > self.current_bet {
                 actions.push("raise");
             }
         }
@@ -263,6 +272,9 @@ impl ServerHoldemState {
                 }
             }
             ServerAction::Raise { target_total_bet } => {
+                if next.acted_mask & bit != 0 {
+                    return Err("betting has not been reopened for this player".into());
+                }
                 if target_total_bet <= next.current_bet || target_total_bet <= before.bet {
                     return Err("raise target is not above the current bet".into());
                 }
@@ -311,6 +323,99 @@ impl ServerHoldemState {
             state: next,
             settlement: None,
         })
+    }
+
+    /// Remove a departing seat from the current hand without requiring it to
+    /// be that seat's turn. An all-in hand remains live because its committed
+    /// chips and showdown eligibility can no longer be withdrawn.
+    pub fn force_fold(&self, seat: u8) -> Result<ServerTransition, String> {
+        self.validate()?;
+        let index = usize::from(seat);
+        if self.finished || index >= SEATS {
+            return Err("cannot leave this completed table".into());
+        }
+        if self.seats[index].folded || self.seats[index].all_in {
+            return Ok(ServerTransition {
+                state: self.clone(),
+                settlement: None,
+            });
+        }
+        let mut next = self.clone();
+        next.seats[index].folded = true;
+        next.acted_mask |= 1u16 << seat;
+        next.call_seq = next
+            .call_seq
+            .checked_add(1)
+            .ok_or("action sequence overflow")?;
+        if next.current_turn == seat {
+            next.current_turn = next.next_actionable(seat).unwrap_or(NO_SEAT);
+        }
+        if next.non_folded_count() <= 1 {
+            return next.finish_hand();
+        }
+        if next.round_closed() {
+            return next.close_round();
+        }
+        next.validate()?;
+        Ok(ServerTransition {
+            state: next,
+            settlement: None,
+        })
+    }
+
+    /// Apply deferred departures after a hand has paid out. `self` is either
+    /// the freshly initialized next hand or a completed table. Any blinds from
+    /// that provisional next hand are refunded before departing balances are
+    /// removed and the hand is dealt again for the remaining seats.
+    pub fn retire_after_hand(
+        &self,
+        retire_mask: u16,
+    ) -> Result<(ServerHoldemState, [u64; SEATS]), String> {
+        let mut bankrolls = [0u64; SEATS];
+        for (index, bankroll) in bankrolls.iter_mut().enumerate() {
+            *bankroll = if self.finished {
+                // A terminal state has already paid the completed hand into
+                // stacks. total_bet is historical and must not be refunded.
+                self.seats[index].stack
+            } else {
+                self.seats[index]
+                    .stack
+                    .checked_add(self.seats[index].total_bet)
+                    .ok_or("leave balance overflow")?
+            };
+        }
+        let mut cashouts = [0u64; SEATS];
+        for index in 0..SEATS {
+            if retire_mask & (1u16 << index) != 0 {
+                cashouts[index] = bankrolls[index];
+                bankrolls[index] = 0;
+            }
+        }
+        if bankrolls.iter().filter(|stack| **stack > 0).count() >= 2 {
+            let deck = shuffled_deck(self.hand_id);
+            return Ok((
+                Self::new(deck, bankrolls, self.hand_id, self.button)?,
+                cashouts,
+            ));
+        }
+        let mut terminal = self.clone();
+        terminal.pot = 0;
+        terminal.current_bet = 0;
+        terminal.acted_mask = 0;
+        terminal.current_turn = NO_SEAT;
+        terminal.street = 6;
+        terminal.finished = true;
+        for index in 0..SEATS {
+            terminal.seats[index] = ServerSeat {
+                stack: bankrolls[index],
+                bet: 0,
+                total_bet: 0,
+                folded: bankrolls[index] == 0,
+                all_in: false,
+            };
+        }
+        terminal.validate_finished()?;
+        Ok((terminal, cashouts))
     }
 
     fn commit(&mut self, index: usize, amount: u64) -> Result<(), String> {
@@ -430,18 +535,7 @@ impl ServerHoldemState {
             });
         }
         let next_button = self.next_occupied(self.button)?;
-        let mut bytes = [0u8; 8];
-        OsRng.fill_bytes(&mut bytes);
-        let mut new_deck = [0u8; DECK_SIZE];
-        for (index, card) in new_deck.iter_mut().enumerate() {
-            *card = index as u8;
-        }
-        for index in (1..DECK_SIZE).rev() {
-            let random = u64::from_le_bytes(bytes) ^ u64::from(self.hand_id) ^ index as u64;
-            let swap = (random as usize) % (index + 1);
-            new_deck.swap(index, swap);
-            bytes.rotate_left(1);
-        }
+        let new_deck = shuffled_deck(self.hand_id);
         let next = Self::new(new_deck, next_stacks, self.hand_id + 1, next_button)?;
         Ok(ServerTransition {
             state: next,
@@ -520,8 +614,7 @@ impl ServerHoldemState {
     }
 
     fn post_blinds(&mut self) -> Result<(), String> {
-        let small = self.next_occupied(self.button)?;
-        let big = self.next_occupied(small)?;
+        let (small, big) = self.blind_seats()?;
         self.commit(
             small as usize,
             SMALL_BLIND.min(self.seats[small as usize].stack),
@@ -537,8 +630,21 @@ impl ServerHoldemState {
     }
 
     fn big_blind_seat(&self) -> Result<u8, String> {
-        let small = self.next_occupied(self.button)?;
-        self.next_occupied(small)
+        self.blind_seats().map(|(_, big)| big)
+    }
+
+    fn blind_seats(&self) -> Result<(u8, u8), String> {
+        if self.seats.iter().filter(|seat| seat.stack > 0).count() == 2 {
+            // Heads-up: the button posts the small blind and acts first before
+            // the flop; the big blind acts first on later streets.
+            let small = self.button;
+            let big = self.next_occupied(small)?;
+            Ok((small, big))
+        } else {
+            let small = self.next_occupied(self.button)?;
+            let big = self.next_occupied(small)?;
+            Ok((small, big))
+        }
     }
 
     fn deal_holes(&mut self) -> Result<(), String> {
@@ -702,6 +808,18 @@ impl ServerHoldemState {
     }
 }
 
+fn shuffled_deck(hand_id: u32) -> [u8; DECK_SIZE] {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    let mut deck = std::array::from_fn(|index| index as u8);
+    for index in (1..DECK_SIZE).rev() {
+        let random = u64::from_le_bytes(bytes) ^ u64::from(hand_id) ^ index as u64;
+        deck.swap(index, (random as usize) % (index + 1));
+        bytes.rotate_left(1);
+    }
+    deck
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +866,209 @@ mod tests {
         assert_eq!(payouts, [3, 4, 0]);
         assert_eq!(winner_mask, 0b011);
         assert_eq!(payouts.iter().sum::<u64>(), state.pot);
+    }
+
+    #[test]
+    fn full_raise_waits_for_every_other_player_before_advancing_the_street() {
+        let deck = std::array::from_fn(|index| index as u8);
+        let state = ServerHoldemState::new(deck, [100; SEATS], 1, 0).unwrap();
+        assert_eq!(state.current_turn, 0);
+
+        // Seat 0 calls the big blind, then the small blind makes a full
+        // raise. Both the big blind and the original caller must respond.
+        let raised = state.apply(ServerAction::Call).unwrap().state;
+        assert_eq!(raised.current_turn, 1);
+        let raised = raised
+            .apply(ServerAction::Raise {
+                target_total_bet: 30,
+            })
+            .unwrap()
+            .state;
+        assert_eq!(raised.current_turn, 2);
+        assert_eq!(raised.street, 2);
+
+        let waiting_for_original_caller = raised.apply(ServerAction::Call).unwrap().state;
+        assert_eq!(waiting_for_original_caller.current_turn, 0);
+        assert_eq!(waiting_for_original_caller.street, 2);
+
+        let flop = waiting_for_original_caller
+            .apply(ServerAction::Call)
+            .unwrap()
+            .state;
+        assert_eq!(flop.street, 3);
+        assert_eq!(flop.current_turn, 1);
+        assert_eq!(flop.current_bet, 0);
+    }
+
+    #[test]
+    fn opening_raise_needs_the_two_remaining_responses() {
+        let deck = std::array::from_fn(|index| index as u8);
+        let state = ServerHoldemState::new(deck, [100; SEATS], 1, 0).unwrap();
+        let raised = state
+            .apply(ServerAction::Raise {
+                target_total_bet: 20,
+            })
+            .unwrap()
+            .state;
+        assert_eq!(raised.current_turn, 1);
+
+        let one_response = raised.apply(ServerAction::Call).unwrap().state;
+        assert_eq!(one_response.current_turn, 2);
+        assert_eq!(one_response.street, 2);
+
+        let flop = one_response.apply(ServerAction::Call).unwrap().state;
+        assert_eq!(flop.street, 3);
+        assert_eq!(flop.current_turn, 1);
+    }
+
+    #[test]
+    fn raise_followed_by_two_folds_settles_the_hand_immediately() {
+        let deck = std::array::from_fn(|index| index as u8);
+        let state = ServerHoldemState::new(deck, [100; SEATS], 1, 0).unwrap();
+        let raised = state
+            .apply(ServerAction::Raise {
+                target_total_bet: 20,
+            })
+            .unwrap()
+            .state;
+        let one_fold = raised.apply(ServerAction::Fold).unwrap().state;
+        assert_eq!(one_fold.current_turn, 2);
+
+        let settled = one_fold.apply(ServerAction::Fold).unwrap();
+        let receipt = settled
+            .settlement
+            .expect("the uncontested raise must settle immediately");
+        assert_eq!(receipt.hand_id, 1);
+        assert_eq!(receipt.winner_mask, 0b001);
+        assert_eq!(receipt.gross_pot, 35); // 5 SB + 10 BB + 20 raise
+
+        // A funded table immediately opens a fresh local hand after emitting
+        // its one Aleo settlement receipt, so the table is playable again.
+        assert_eq!(settled.state.hand_id, 2);
+        assert!(!settled.state.finished);
+        assert_ne!(settled.state.current_turn, NO_SEAT);
+    }
+
+    #[test]
+    fn force_fold_removes_an_out_of_turn_player_without_skipping_the_actor() {
+        let deck = std::array::from_fn(|index| index as u8);
+        let state = ServerHoldemState::new(deck, [100; SEATS], 1, 0).unwrap();
+        assert_eq!(state.current_turn, 0);
+
+        let departed = state.force_fold(1).unwrap();
+        assert!(departed.settlement.is_none());
+        assert!(departed.state.seats[1].folded);
+        assert_eq!(departed.state.current_turn, 0);
+
+        let waiting_for_big_blind = departed.state.apply(ServerAction::Call).unwrap().state;
+        assert_eq!(waiting_for_big_blind.current_turn, 2);
+        let flop = waiting_for_big_blind
+            .apply(ServerAction::Check)
+            .unwrap()
+            .state;
+        assert_eq!(flop.street, 3);
+    }
+
+    #[test]
+    fn force_fold_keeps_an_all_in_departure_live_for_showdown() {
+        let deck = std::array::from_fn(|index| index as u8);
+        let state = ServerHoldemState::new(deck, [100, SMALL_BLIND, 100], 1, 0).unwrap();
+        assert!(state.seats[1].all_in);
+        assert!(!state.seats[1].folded);
+
+        let departure = state.force_fold(1).unwrap();
+        assert!(departure.settlement.is_none());
+        assert!(departure.state.seats[1].all_in);
+        assert!(!departure.state.seats[1].folded);
+        assert_eq!(departure.state.non_folded_mask() & 0b010, 0b010);
+    }
+
+    #[test]
+    fn short_all_in_raise_does_not_reopen_a_previous_callers_raise() {
+        let deck = std::array::from_fn(|index| index as u8);
+        let state = ServerHoldemState::new(deck, [100, 12, 100], 1, 0).unwrap();
+        let first_call = state.apply(ServerAction::Call).unwrap().state;
+        assert_eq!(first_call.current_turn, 1);
+        assert!(first_call.available_actions().contains(&"raise"));
+
+        let short_raise = first_call
+            .apply(ServerAction::Raise {
+                target_total_bet: 12,
+            })
+            .unwrap()
+            .state;
+        assert!(short_raise.seats[1].all_in);
+        let big_blind_call = short_raise.apply(ServerAction::Call).unwrap().state;
+        assert_eq!(big_blind_call.current_turn, 0);
+        assert!(big_blind_call.available_actions().contains(&"call"));
+        assert!(!big_blind_call.available_actions().contains(&"raise"));
+        assert!(
+            big_blind_call
+                .apply(ServerAction::Raise {
+                    target_total_bet: 30,
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn heads_up_button_posts_small_blind_and_acts_first_preflop() {
+        let deck = std::array::from_fn(|index| index as u8);
+        // The requested button is empty and is normalized to the next funded
+        // seat before heads-up blinds are posted.
+        let state = ServerHoldemState::new(deck, [100, 0, 100], 1, 1).unwrap();
+        assert_eq!(state.button, 2);
+        assert_eq!(state.seats[2].bet, SMALL_BLIND);
+        assert_eq!(state.seats[0].bet, BIG_BLIND);
+        assert_eq!(state.current_turn, 2);
+
+        let called = state.apply(ServerAction::Call).unwrap().state;
+        assert_eq!(called.current_turn, 0);
+        let flop = called.apply(ServerAction::Check).unwrap().state;
+        assert_eq!(flop.street, 3);
+        assert_eq!(flop.current_turn, 0);
+    }
+
+    #[test]
+    fn retire_after_hand_preserves_all_chips_and_refunds_provisional_blinds() {
+        let deck = std::array::from_fn(|index| index as u8);
+        let state = ServerHoldemState::new(deck, [100; SEATS], 1, 0).unwrap();
+        let raised = state
+            .apply(ServerAction::Raise {
+                target_total_bet: 20,
+            })
+            .unwrap()
+            .state;
+        let one_fold = raised.apply(ServerAction::Fold).unwrap().state;
+        let next_hand = one_fold.apply(ServerAction::Fold).unwrap().state;
+
+        let (retired, cashouts) = next_hand.retire_after_hand(0b001).unwrap();
+        assert_eq!(cashouts[1..], [0, 0]);
+        assert_eq!(retired.seats[0].stack, 0);
+        assert_eq!(
+            retired.seats.iter().map(|seat| seat.stack).sum::<u64>()
+                + retired.pot
+                + cashouts.iter().sum::<u64>(),
+            300
+        );
+    }
+
+    #[test]
+    fn terminal_cashout_does_not_refund_historical_contributions_twice() {
+        let deck = std::array::from_fn(|index| index as u8);
+        let mut terminal = ServerHoldemState::new(deck, [100; SEATS], 1, 0).unwrap();
+        terminal.finished = true;
+        terminal.street = 6;
+        terminal.current_turn = NO_SEAT;
+        terminal.seats[0].stack = 300;
+        terminal.seats[0].total_bet = 40;
+        terminal.seats[1].stack = 0;
+        terminal.seats[1].total_bet = 30;
+        terminal.seats[2].stack = 0;
+        terminal.seats[2].total_bet = 30;
+
+        let (retired, cashouts) = terminal.retire_after_hand(0b001).unwrap();
+        assert_eq!(cashouts, [300, 0, 0]);
+        assert_eq!(retired.seats.iter().map(|seat| seat.stack).sum::<u64>(), 0);
     }
 }
