@@ -15,8 +15,17 @@ pub const NO_SEAT: u8 = u8::MAX;
 pub const SMALL_BLIND: u64 = 5;
 pub const BIG_BLIND: u64 = 10;
 pub const CHIPS_PER_ALEO: u64 = 1_000;
+pub const MICROCREDITS_PER_ALEO: u64 = 1_000_000;
 pub const DEFAULT_BUY_IN_ALEO: u64 = 1;
 pub const DEFAULT_BUY_IN: u64 = CHIPS_PER_ALEO * DEFAULT_BUY_IN_ALEO;
+
+/// Convert the server's chip denomination into public Aleo credits. A single
+/// chip is exactly 1/1,000 ALEO, so a 1,000-chip buy-in transfers 1 ALEO.
+pub fn microcredits_for_chips(chips: u64) -> Result<u64, String> {
+    chips
+        .checked_mul(MICROCREDITS_PER_ALEO / CHIPS_PER_ALEO)
+        .ok_or_else(|| "buy-in exceeds the public-credit amount limit".into())
+}
 
 /// Validate the table buy-in using the same minimum-chip rule as the
 /// reference texas_poker contract.  The server keeps the value in the local
@@ -86,6 +95,41 @@ pub struct ServerSettlement {
 }
 
 impl ServerHoldemState {
+    /// Construct a persistent lobby state. Seats may be empty (stack zero),
+    /// and the hand is only dealt once at least two seats have bought in.
+    pub fn waiting(
+        deck: [u8; DECK_SIZE],
+        hand_id: u32,
+        button: u8,
+        stacks: [u64; SEATS],
+    ) -> Result<Self, String> {
+        let state = Self {
+            hand_id,
+            call_seq: 0,
+            street: 2,
+            button: button % SEATS as u8,
+            current_turn: NO_SEAT,
+            current_bet: 0,
+            min_raise: BIG_BLIND,
+            pot: 0,
+            acted_mask: 0,
+            seats: std::array::from_fn(|index| ServerSeat {
+                stack: stacks[index],
+                bet: 0,
+                total_bet: 0,
+                folded: stacks[index] == 0,
+                all_in: false,
+            }),
+            community: [NO_CARD; 5],
+            hole_cards: [[NO_CARD; 2]; SEATS],
+            deck,
+            deck_pos: 0,
+            finished: false,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
     pub fn new(
         deck: [u8; DECK_SIZE],
         stacks: [u64; SEATS],
@@ -825,6 +869,11 @@ fn shuffled_deck(hand_id: u32) -> [u8; DECK_SIZE] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_thousand_chips_costs_one_public_aleo_credit() {
+        assert_eq!(microcredits_for_chips(CHIPS_PER_ALEO).unwrap(), MICROCREDITS_PER_ALEO);
+    }
 
     #[test]
     fn split_odd_chips_starts_clockwise_after_button() {

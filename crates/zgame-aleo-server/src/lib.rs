@@ -508,6 +508,11 @@ impl GameStore {
                     ServerError::GameStore(format!("decode {}: {error}", path.display()))
                 })?
             }
+            5 => DurableGameSnapshotV5::try_from_slice(&bytes)
+                .map_err(|error| {
+                    ServerError::GameStore(format!("decode {}: {error}", path.display()))
+                })?
+                .into_current(),
             3 => DurableGameSnapshotV3::try_from_slice(&bytes)
                 .map_err(|error| {
                     ServerError::GameStore(format!("decode {}: {error}", path.display()))
@@ -802,6 +807,8 @@ struct TableRecord {
     lobby_slot: Option<u8>,
     players: Vec<String>,
     buy_in: u64,
+    buy_in_intents: Vec<BuyInIntent>,
+    funding_transactions: Vec<FundingRecord>,
     phase: TablePhase,
     deck: [u8; aleo_varuna::DECK_SIZE],
     last_job: Option<String>,
@@ -811,6 +818,30 @@ struct TableRecord {
     leaves: Vec<LeaveRecord>,
     turn_started_at: u64,
     chain: TableChainState,
+}
+
+/// A short-lived seat reservation created before a wallet broadcasts its
+/// public-credit transfer. The transfer itself cannot carry arbitrary table
+/// metadata, so binding it to this durable, wallet-authenticated intent keeps
+/// a payment from being applied to another table or seat.
+#[derive(Debug, Clone, BorshSerialize, BorshDeserialize)]
+struct BuyInIntent {
+    id: String,
+    seat: u8,
+    address: String,
+    amount: u64,
+    expires_at: u64,
+}
+
+/// A finalized public-credit transfer consumed exactly once as poker funding.
+#[derive(Debug, Clone, BorshSerialize, BorshDeserialize)]
+struct FundingRecord {
+    seat: u8,
+    address: String,
+    amount: u64,
+    microcredits: u64,
+    transaction_id: String,
+    block_height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, BorshSerialize, BorshDeserialize)]
@@ -879,7 +910,7 @@ struct AleoCallResponse {
     inputs: Vec<String>,
 }
 
-const GAME_SNAPSHOT_SCHEMA_VERSION: u16 = 5;
+const GAME_SNAPSHOT_SCHEMA_VERSION: u16 = 6;
 const SERVER_HAND_INTERMISSION_SECONDS: u64 = 10;
 
 #[derive(BorshSerialize, BorshDeserialize)]
@@ -887,6 +918,42 @@ struct DurableGameSnapshot {
     schema_version: u16,
     nonce: u64,
     tables: Vec<DurableTableRecord>,
+}
+
+/// Snapshot layout before wallet-funded public-credit buy-ins were persisted.
+#[derive(BorshDeserialize)]
+struct DurableGameSnapshotV5 {
+    schema_version: u16,
+    nonce: u64,
+    tables: Vec<DurableTableRecordV5>,
+}
+
+impl DurableGameSnapshotV5 {
+    fn into_current(self) -> DurableGameSnapshot {
+        debug_assert_eq!(self.schema_version, 5);
+        DurableGameSnapshot {
+            schema_version: GAME_SNAPSHOT_SCHEMA_VERSION,
+            nonce: self.nonce,
+            tables: self.tables.into_iter().map(|table| DurableTableRecord {
+                id: table.id,
+                players: table.players,
+                phase_kind: table.phase_kind,
+                phase_bytes: table.phase_bytes,
+                deck: table.deck,
+                last_job: table.last_job,
+                settlement: table.settlement,
+                settlement_history: table.settlement_history,
+                pending_leave_mask: table.pending_leave_mask,
+                leaves: table.leaves,
+                turn_started_at: table.turn_started_at,
+                chain: table.chain,
+                buy_in: table.buy_in,
+                lobby_slot: table.lobby_slot,
+                buy_in_intents: Vec::new(),
+                funding_transactions: Vec::new(),
+            }).collect(),
+        }
+    }
 }
 
 /// Snapshot layout used before settlements were retained per hand.
@@ -929,6 +996,8 @@ impl DurableGameSnapshotV4 {
                     chain: table.chain,
                     buy_in: table.buy_in,
                     lobby_slot: None,
+                    buy_in_intents: Vec::new(),
+                    funding_transactions: Vec::new(),
                 })
                 .collect(),
         }
@@ -959,6 +1028,8 @@ impl DurableGameSnapshotV3 {
                     chain: table.chain,
                     buy_in: table.buy_in,
                     lobby_slot: None,
+                    buy_in_intents: Vec::new(),
+                    funding_transactions: Vec::new(),
                 })
                 .collect(),
         }
@@ -997,6 +1068,8 @@ impl DurableGameSnapshotV2 {
                     chain: table.chain,
                     buy_in: server_holdem::DEFAULT_BUY_IN,
                     lobby_slot: None,
+                    buy_in_intents: Vec::new(),
+                    funding_transactions: Vec::new(),
                 })
                 .collect(),
         }
@@ -1036,6 +1109,8 @@ impl DurableGameSnapshotV1 {
                     chain: table.chain,
                     buy_in: server_holdem::DEFAULT_BUY_IN,
                     lobby_slot: None,
+                    buy_in_intents: Vec::new(),
+                    funding_transactions: Vec::new(),
                 })
                 .collect(),
         }
@@ -1044,6 +1119,26 @@ impl DurableGameSnapshotV1 {
 
 #[derive(BorshSerialize, BorshDeserialize)]
 struct DurableTableRecord {
+    id: String,
+    players: Vec<String>,
+    phase_kind: u8,
+    phase_bytes: Vec<u8>,
+    deck: [u8; aleo_varuna::DECK_SIZE],
+    last_job: Option<String>,
+    settlement: Option<SettlementRecord>,
+    settlement_history: Vec<SettlementRecord>,
+    pending_leave_mask: u16,
+    leaves: Vec<LeaveRecord>,
+    turn_started_at: u64,
+    chain: TableChainState,
+    buy_in: u64,
+    lobby_slot: Option<u8>,
+    buy_in_intents: Vec<BuyInIntent>,
+    funding_transactions: Vec<FundingRecord>,
+}
+
+#[derive(BorshDeserialize)]
+struct DurableTableRecordV5 {
     id: String,
     players: Vec<String>,
     phase_kind: u8,
@@ -1143,6 +1238,8 @@ impl TableRecord {
             chain: self.chain.clone(),
             buy_in: self.buy_in,
             lobby_slot: self.lobby_slot,
+            buy_in_intents: self.buy_in_intents.clone(),
+            funding_transactions: self.funding_transactions.clone(),
         })
     }
 
@@ -1250,6 +1347,8 @@ impl TableRecord {
             lobby_slot: value.lobby_slot,
             players: value.players,
             buy_in: value.buy_in,
+            buy_in_intents: value.buy_in_intents,
+            funding_transactions: value.funding_transactions,
             phase,
             deck: value.deck,
             last_job: value.last_job,
@@ -2599,6 +2698,11 @@ fn router_with_state(config: &ServerConfig, state: AppState) -> Result<Router, S
         .route("/api/aleo/tables", get(list_tables).post(create_table))
         .route("/api/aleo/tables/events", get(lobby_events))
         .route("/api/aleo/tables/:table_id", get(get_table))
+        .route(
+            "/api/aleo/tables/:table_id/buy-in/intents",
+            post(create_buy_in_intent),
+        )
+        .route("/api/aleo/tables/:table_id/buy-in", post(buy_in))
         .route("/api/aleo/tables/:table_id/leave", post(leave_table))
         .route("/api/aleo/tables/:table_id/events", get(table_events))
         .route(
@@ -2646,10 +2750,243 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     let state = AppState::new(&config)?;
     let app = router_with_state(&config, state.clone())?;
     if config.gameplay_mode == GameplayMode::Server {
+        initialize_fixed_lobby(&state);
         start_server_timeout_watchdog(state);
     }
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Keep six stable lobby slots alive across restarts. The native Aleo genesis
+/// is created by the configured executor; player identities are intentionally
+/// empty until wallets buy in to the Web2 server table.
+fn initialize_fixed_lobby(state: &AppState) {
+    let Some(server) = state.server_game.clone() else {
+        return;
+    };
+    let occupied = server
+        .table_refs()
+        .ok()
+        .map(|tables| {
+            tables
+                .into_iter()
+                .filter_map(|table| table.lock().ok().and_then(|table| table.lobby_slot))
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let operator = state.table_operator.clone().unwrap_or_default();
+    for slot in 1..=6u8 {
+        if occupied.contains(&slot) {
+            continue;
+        }
+        let nonce = server.next_nonce();
+        let deck = shuffled_deck();
+        let chain = if state.network == AleoNetwork::Mock {
+            TableChainState::Mock
+        } else {
+            let Some(operator) = (!operator.is_empty()).then_some(operator.as_str()) else {
+                tracing::error!(
+                    slot,
+                    "cannot initialize fixed table without executor address"
+                );
+                continue;
+            };
+            let placeholders = vec![operator.to_owned(); 3];
+            let Ok(betting) = local_initial_table_with_deck_and_timeouts_and_buy_in(
+                state.network,
+                &placeholders,
+                nonce,
+                deck,
+                state.betting_timeout_blocks,
+                state.reveal_timeout_blocks,
+                server_holdem::DEFAULT_BUY_IN,
+            ) else {
+                tracing::error!(slot, "failed to construct fixed table genesis state");
+                continue;
+            };
+            let Ok((expected, call)) = table_creation_call(&betting, operator, nonce) else {
+                tracing::error!(slot, "failed to construct fixed table genesis call");
+                continue;
+            };
+            let id = match field_hex(betting.global.table_id) {
+                Ok(id) => id,
+                Err(error) => {
+                    tracing::error!(slot, %error.message, "failed to encode fixed table ID");
+                    continue;
+                }
+            };
+            let phase = match server_holdem::ServerHoldemState::waiting(
+                deck,
+                1,
+                0,
+                [0; server_holdem::SEATS],
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::error!(slot, %error, "failed to construct empty fixed table");
+                    continue;
+                }
+            };
+            let table = TableRecord {
+                id: id.clone(),
+                lobby_slot: Some(slot),
+                players: vec![String::new(); server_holdem::SEATS],
+                buy_in: server_holdem::DEFAULT_BUY_IN,
+                buy_in_intents: Vec::new(),
+                funding_transactions: Vec::new(),
+                phase: TablePhase::Server(phase),
+                deck,
+                last_job: None,
+                settlement: None,
+                settlement_history: Vec::new(),
+                pending_leave_mask: 0,
+                leaves: Vec::new(),
+                turn_started_at: unix_seconds(),
+                chain: TableChainState::Prepared { expected, call },
+            };
+            if let Err(error) = server
+                .insert_table(table)
+                .and_then(|_| server.persist_table(&id).map_err(ApiError::internal))
+            {
+                tracing::error!(slot, %error.message, "failed to persist fixed table");
+            }
+            continue;
+        };
+        let id = opaque_id(&[b"zgame-fixed-table", &[slot], &nonce.to_le_bytes()]);
+        let phase = match server_holdem::ServerHoldemState::waiting(
+            deck,
+            1,
+            0,
+            [0; server_holdem::SEATS],
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!(slot, %error, "failed to construct empty fixed table");
+                continue;
+            }
+        };
+        let table = TableRecord {
+            id: id.clone(),
+            lobby_slot: Some(slot),
+            players: vec![String::new(); server_holdem::SEATS],
+            buy_in: server_holdem::DEFAULT_BUY_IN,
+            buy_in_intents: Vec::new(),
+            funding_transactions: Vec::new(),
+            phase: TablePhase::Server(phase),
+            deck,
+            last_job: None,
+            settlement: None,
+            settlement_history: Vec::new(),
+            pending_leave_mask: 0,
+            leaves: Vec::new(),
+            turn_started_at: unix_seconds(),
+            chain,
+        };
+        if let Err(error) = server
+            .insert_table(table)
+            .and_then(|_| server.persist_table(&id).map_err(ApiError::internal))
+        {
+            tracing::error!(slot, %error.message, "failed to persist fixed table");
+        }
+    }
+    if state.network != AleoNetwork::Mock {
+        start_fixed_lobby_executor(state.clone());
+    }
+}
+
+fn start_fixed_lobby_executor(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            ticker.tick().await;
+            let Some(server) = state.server_game.clone() else {
+                return;
+            };
+            let Ok(refs) = server.table_refs() else {
+                continue;
+            };
+            for table_ref in refs {
+                let status = table_ref
+                    .lock()
+                    .ok()
+                    .map(|table| (table.id.clone(), table.chain.clone()));
+                let Some((table_id, chain)) = status else {
+                    continue;
+                };
+                match chain {
+                    TableChainState::Prepared { call, .. } => {
+                        let Some(execution) = state.table_creation_execution.clone() else {
+                            continue;
+                        };
+                        let result = tokio::task::spawn_blocking(move || {
+                            execute_table_creation_with_executor(state.network, execution, call)
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(transaction_id)) => {
+                                if let Some(table_ref) = server.table(&table_id) {
+                                    if let Ok(mut table) = table_ref.lock() {
+                                        if let TableChainState::Prepared { expected, .. } =
+                                            table.chain.clone()
+                                        {
+                                            table.chain = TableChainState::Submitted {
+                                                expected,
+                                                transaction_id,
+                                            };
+                                        }
+                                    }
+                                    let _ = server.persist_table(&table_id);
+                                    state.events.publish(&table_id);
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                tracing::warn!(%error.message, table_id, "fixed table executor submission failed; retrying")
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, table_id, "fixed table executor task failed; retrying")
+                            }
+                        }
+                    }
+                    TableChainState::Submitted {
+                        expected,
+                        transaction_id,
+                    } => {
+                        match observe_table_creation(
+                            &state,
+                            &transaction_id,
+                            expected.logical.table_id,
+                        )
+                        .await
+                        {
+                            Ok(Some(observation))
+                                if observation.execution_status
+                                    == AleoExecutionStatus::Accepted =>
+                            {
+                                if let Some(table_ref) = server.table(&table_id) {
+                                    if let Ok(mut table) = table_ref.lock() {
+                                        table.chain = TableChainState::Confirmed {
+                                            transaction_id,
+                                            block_height: observation.block_height,
+                                        };
+                                    }
+                                    let _ = server.persist_table(&table_id);
+                                    state.events.publish(&table_id);
+                                }
+                            }
+                            Ok(Some(observation)) => {
+                                tracing::warn!(table_id, status = ?observation.execution_status, "fixed table genesis was rejected")
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::debug!(table_id, %error.message, "fixed table genesis is not final yet")
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
 }
 
 async fn create_challenge(
@@ -2777,6 +3114,37 @@ struct CreateTableRequest {
     /// replace this with per-player funding records; the game engine itself
     /// only consumes the validated amount.
     buy_in: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuyInRequest {
+    amount: Option<u64>,
+    intent_id: String,
+    transaction_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuyInIntentRequest {
+    amount: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct BuyInIntentResponse {
+    intent_id: String,
+    recipient: String,
+    amount: u64,
+    microcredits: u64,
+    expires_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct BuyInResponse {
+    /// `pending` means the wallet broadcast succeeded but Aleo has not yet
+    /// finalized the exact public-credit transfer. The browser must poll with
+    /// the same intent and transaction ID; it must not sign a second payment.
+    status: &'static str,
+    transaction_id: String,
+    table: TableResponse,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3034,6 +3402,8 @@ async fn create_table(
         lobby_slot: request.lobby_slot,
         players,
         buy_in,
+        buy_in_intents: Vec::new(),
+        funding_transactions: Vec::new(),
         phase,
         deck,
         last_job: None,
@@ -3072,6 +3442,289 @@ async fn get_table(
         &table_id,
         Some(&claims.address),
     )?))
+}
+
+/// Reserve an empty seat before a wallet broadcasts its public-credit
+/// transfer. This prevents a user from paying into a table that becomes full
+/// while their wallet waits for Aleo finality.
+async fn create_buy_in_intent(
+    State(state): State<AppState>,
+    Path(table_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<BuyInIntentRequest>,
+) -> Result<Json<BuyInIntentResponse>, ApiError> {
+    let claims = authorize_headers(&state, &headers)?;
+    if state.gameplay_mode != GameplayMode::Server {
+        return Err(ApiError::conflict(
+            "buy-in is available only in server gameplay mode",
+        ));
+    }
+    let table_id = canonical_table_id(&table_id)?;
+    let amount = request.amount.unwrap_or(server_holdem::DEFAULT_BUY_IN);
+    server_holdem::validate_buy_in(amount).map_err(ApiError::bad_request)?;
+    let microcredits = server_holdem::microcredits_for_chips(amount)
+        .map_err(ApiError::bad_request)?;
+    let recipient = state.table_operator.clone().ok_or_else(|| {
+        ApiError::unavailable("Aleo custody operator is not configured")
+    })?;
+    let server = state
+        .server_game
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("server game store is unavailable"))?;
+    let table_ref = server
+        .table(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    let intent = {
+        let mut table = table_ref
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        if !matches!(
+            &table.chain,
+            TableChainState::Mock | TableChainState::Confirmed { .. }
+        ) {
+            return Err(ApiError::conflict(
+                "Aleo table creation has not finalized yet",
+            ));
+        }
+        let now = unix_seconds();
+        table.buy_in_intents.retain(|intent| intent.expires_at > now);
+        if table
+            .players
+            .iter()
+            .any(|address| address == &claims.address)
+        {
+            return Err(ApiError::conflict(
+                "this wallet is already seated at the table",
+            ));
+        }
+        if let Some(existing) = table
+            .buy_in_intents
+            .iter()
+            .find(|intent| intent.address == claims.address)
+            .cloned()
+        {
+            // Intent creation is deliberately idempotent. A wallet can reject
+            // the first popup or a browser can retry the request after a
+            // network timeout; neither case should strand the reserved seat
+            // behind a 409 response.
+            return Ok(Json(BuyInIntentResponse {
+                intent_id: existing.id,
+                recipient,
+                amount: existing.amount,
+                microcredits: server_holdem::microcredits_for_chips(existing.amount)
+                    .map_err(ApiError::bad_request)?,
+                expires_at: existing.expires_at,
+            }));
+        }
+        let seat = table
+            .players
+            .iter()
+            .position(String::is_empty)
+            .ok_or_else(|| ApiError::conflict("all table seats are occupied"))?;
+        let TablePhase::Server(current) = &table.phase else {
+            return Err(ApiError::conflict(
+                "table does not have a server-side Hold'em state",
+            ));
+        };
+        let current = current.clone();
+        if current.current_turn != server_holdem::NO_SEAT || current.pot != 0 {
+            return Err(ApiError::conflict("buy-in is only available between hands"));
+        }
+        if current.seats[seat].stack != 0 {
+            return Err(ApiError::conflict("the selected seat is still funded"));
+        }
+        let intent = BuyInIntent {
+            id: random_buy_in_intent_id(),
+            seat: seat as u8,
+            address: claims.address.clone(),
+            amount,
+            expires_at: now.saturating_add(15 * 60),
+        };
+        table.buy_in_intents.push(intent.clone());
+        intent
+    };
+    server
+        .persist_table(&table_id)
+        .map_err(ApiError::internal)?;
+    state.events.publish(&table_id);
+    Ok(Json(BuyInIntentResponse {
+        intent_id: intent.id,
+        recipient,
+        amount,
+        microcredits,
+        expires_at: intent.expires_at,
+    }))
+}
+
+/// Admit a wallet into its reserved seat only after the exact public-credit
+/// transfer is finalized. A submitted transaction never grants a poker stack.
+async fn buy_in(
+    State(state): State<AppState>,
+    Path(table_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<BuyInRequest>,
+) -> Result<Json<BuyInResponse>, ApiError> {
+    let claims = authorize_headers(&state, &headers)?;
+    if state.gameplay_mode != GameplayMode::Server {
+        return Err(ApiError::conflict(
+            "buy-in is available only in server gameplay mode",
+        ));
+    }
+    let table_id = canonical_table_id(&table_id)?;
+    let amount = request.amount.unwrap_or(server_holdem::DEFAULT_BUY_IN);
+    server_holdem::validate_buy_in(amount).map_err(ApiError::bad_request)?;
+    validate_transaction_id(state.network, &request.transaction_id)?;
+    let microcredits = server_holdem::microcredits_for_chips(amount)
+        .map_err(ApiError::bad_request)?;
+    let recipient = state.table_operator.clone().ok_or_else(|| {
+        ApiError::unavailable("Aleo custody operator is not configured")
+    })?;
+    let server = state
+        .server_game
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("server game store is unavailable"))?;
+    let table_ref = server
+        .table(&table_id)
+        .ok_or_else(|| ApiError::not_found("Aleo table was not found"))?;
+    let intent = {
+        let table = table_ref
+            .lock()
+            .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+        table
+            .buy_in_intents
+            .iter()
+            .find(|intent| {
+                intent.id == request.intent_id
+                    && intent.address == claims.address
+                    && intent.amount == amount
+                    && intent.expires_at > unix_seconds()
+            })
+            .cloned()
+            .ok_or_else(|| ApiError::conflict("buy-in intent is missing or expired"))?
+    };
+    match observe_public_credit_transfer(
+        &state,
+        &request.transaction_id,
+        &claims.address,
+        &recipient,
+        microcredits,
+    )
+    .await?
+    {
+        PublicCreditTransferObservation::Pending => {
+            let table = table_ref
+                .lock()
+                .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+            return Ok(Json(BuyInResponse {
+                status: "pending",
+                transaction_id: request.transaction_id,
+                table: table_response_for(&table, Some(&claims.address))?,
+            }));
+        }
+        PublicCreditTransferObservation::Rejected => {
+            return Err(ApiError::bad_request(
+                "the wallet buy-in transaction was rejected or aborted by Aleo",
+            ));
+        }
+        PublicCreditTransferObservation::Accepted { block_height } => {
+            // Server gameplay keeps its active tables outside `state.game`.
+            // Reuse this otherwise idle mutex as a process-wide funding gate:
+            // two concurrent requests must never consume one public transfer
+            // into two different reserved seats.
+            let _funding_guard = state
+                .game
+                .lock()
+                .map_err(|_| ApiError::unavailable("buy-in funding gate is poisoned"))?;
+            let already_used = server
+                .table_refs()?
+                .into_iter()
+                .any(|candidate| {
+                    candidate.lock().ok().is_some_and(|table| {
+                        table
+                            .funding_transactions
+                            .iter()
+                            .any(|funding| funding.transaction_id == request.transaction_id)
+                    })
+                });
+            if already_used {
+                return Err(ApiError::conflict(
+                    "this public-credit transaction has already funded a table seat",
+                ));
+            }
+            let snapshot = {
+                let mut table = table_ref
+                    .lock()
+                    .map_err(|_| ApiError::unavailable("server table lock is poisoned"))?;
+                let intent_index = table
+                    .buy_in_intents
+                    .iter()
+                    .position(|candidate| candidate.id == intent.id)
+                    .ok_or_else(|| ApiError::conflict("buy-in intent is no longer active"))?;
+                if table.players[usize::from(intent.seat)].is_empty()
+                    && matches!(&table.chain, TableChainState::Mock | TableChainState::Confirmed { .. })
+                {
+                    let TablePhase::Server(current) = &table.phase else {
+                        return Err(ApiError::conflict(
+                            "table does not have a server-side Hold'em state",
+                        ));
+                    };
+                    let current = current.clone();
+                    if current.current_turn != server_holdem::NO_SEAT || current.pot != 0 {
+                        return Err(ApiError::conflict("buy-in is only available between hands"));
+                    }
+                    let seat = usize::from(intent.seat);
+                    if current.seats[seat].stack != 0 {
+                        return Err(ApiError::conflict("the reserved seat is no longer available"));
+                    }
+                    let mut stacks = current.seats.map(|value| value.stack);
+                    stacks[seat] = amount;
+                    table.players[seat] = claims.address.clone();
+                    table.leaves.retain(|leave| usize::from(leave.seat) != seat);
+                    table.pending_leave_mask &= !(1u16 << seat);
+                    let next = if stacks.iter().filter(|stack| **stack > 0).count() >= 2 {
+                        server_holdem::ServerHoldemState::new(
+                            shuffled_deck(),
+                            stacks,
+                            current.hand_id.max(1),
+                            current.button,
+                        )
+                        .map_err(ApiError::internal)?
+                    } else {
+                        server_holdem::ServerHoldemState::waiting(
+                            current.deck,
+                            current.hand_id.max(1),
+                            current.button,
+                            stacks,
+                        )
+                        .map_err(ApiError::internal)?
+                    };
+                    table.deck = next.deck;
+                    table.phase = TablePhase::Server(next);
+                    table.turn_started_at = unix_seconds();
+                    table.last_job = None;
+                    table.buy_in_intents.swap_remove(intent_index);
+                    table.funding_transactions.push(FundingRecord {
+                        seat: intent.seat,
+                        address: claims.address.clone(),
+                        amount,
+                        microcredits,
+                        transaction_id: request.transaction_id.clone(),
+                        block_height,
+                    });
+                    table_response_for(&table, Some(&claims.address))?
+                } else {
+                    return Err(ApiError::conflict("the reserved buy-in seat is no longer available"));
+                }
+            };
+            server.persist_table(&table_id).map_err(ApiError::internal)?;
+            state.events.publish(&table_id);
+            Ok(Json(BuyInResponse {
+                status: "funded",
+                transaction_id: request.transaction_id,
+                table: snapshot,
+            }))
+        }
+    }
 }
 
 async fn leave_table(
@@ -3152,6 +3805,26 @@ async fn leave_table(
             // the new hand or waiting for the Aleo executor.
             server_holdem::ServerTransition {
                 state: server_state,
+                settlement: None,
+            }
+        } else if server_state.current_turn == server_holdem::NO_SEAT && server_state.pot == 0 {
+            // A table with fewer than two funded seats is waiting for buy-ins;
+            // leaving is an immediate local cash-out and must free the seat.
+            let mut waiting = server_state;
+            let amount = waiting.seats[seat].stack;
+            waiting.seats[seat].stack = 0;
+            waiting.seats[seat].folded = true;
+            if let Some(leave) = table
+                .leaves
+                .iter_mut()
+                .find(|leave| usize::from(leave.seat) == seat)
+            {
+                leave.amount = Some(amount);
+                leave.status = LeaveStatus::Ready;
+            }
+            table.players[seat].clear();
+            server_holdem::ServerTransition {
+                state: waiting,
                 settlement: None,
             }
         } else if server_state.finished {
@@ -4669,11 +5342,22 @@ fn advance_expired_server_tables_once(state: &AppState, now: u64) -> Result<usiz
                 } else if value.finished {
                     if value.seats.iter().filter(|seat| seat.stack > 0).count() < 2 {
                         let table_id = table.id.clone();
-                        if clear_settled_zero_stack_players(&mut table) {
-                            Some((table_id, None, Vec::new(), table.clone()))
-                        } else {
-                            None
-                        }
+                        let finished_state = value.clone();
+                        clear_settled_zero_stack_players(&mut table);
+                        let stacks = finished_state.seats.map(|seat| seat.stack);
+                        let waiting = server_holdem::ServerHoldemState::waiting(
+                            finished_state.deck,
+                            finished_state.hand_id,
+                            finished_state.button,
+                            stacks,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        table.pending_leave_mask = 0;
+                        table.settlement = None;
+                        table.deck = waiting.deck;
+                        table.phase = TablePhase::Server(waiting);
+                        table.turn_started_at = now;
+                        Some((table_id, None, Vec::new(), table.clone()))
                     } else {
                         if now < table.turn_started_at {
                             continue;
@@ -5715,42 +6399,11 @@ fn schedule_server_settlement_submission(
 fn execute_leave_with_executor(
     network: AleoNetwork,
     execution: ExecutionConfig,
-    program: &str,
-    table_id: &str,
     leave: &LeaveRecord,
 ) -> Result<String, String> {
     let amount = leave.amount.ok_or("leave amount is not finalized")?;
-    let table_bytes = hex::decode(table_id).map_err(|_| "leave table ID is not hexadecimal")?;
-    let table_field = NativeField::from_bytes_le(&table_bytes)
-        .map_err(|error| format!("decode leave table ID: {error}"))?;
-    let commitment = opaque_digest(&[
-        b"zgame-aleo/server-leave-v1",
-        table_id.as_bytes(),
-        &leave.requested_hand_id.to_le_bytes(),
-        &[leave.seat],
-        &amount.to_le_bytes(),
-    ]);
-    let nullifier = opaque_digest(&[
-        b"zgame-aleo/server-leave-nullifier-v1",
-        table_id.as_bytes(),
-        leave.address.as_bytes(),
-        &leave.requested_hand_id.to_le_bytes(),
-    ]);
-    let leave_key = opaque_digest(&[
-        b"zgame-aleo/server-leave-key-v1",
-        table_id.as_bytes(),
-        &[leave.seat],
-        &leave.requested_hand_id.to_le_bytes(),
-    ]);
-    let inputs = vec![
-        table_field.to_string(),
-        format!("{}u32", leave.requested_hand_id),
-        format!("{}u8", leave.seat),
-        format!("{amount}u64"),
-        field_from_digest_text(commitment).map_err(|error| error.message)?,
-        field_from_digest_text(nullifier).map_err(|error| error.message)?,
-        field_from_digest_text(leave_key).map_err(|error| error.message)?,
-    ];
+    let microcredits = server_holdem::microcredits_for_chips(amount)?;
+    let inputs = vec![leave.address.clone(), format!("{microcredits}u64")];
     macro_rules! execute {
         ($network:ty, $name:literal) => {{
             let signer = LeoCliExecutionSigner::<$network>::new(
@@ -5762,7 +6415,7 @@ fn execute_leave_with_executor(
             )
             .map_err(|error| error.to_string())?;
             let transaction = signer
-                .sign_literal_execution(program, "leave_v1", &inputs)
+                .sign_literal_execution("credits.aleo", "transfer_public", &inputs)
                 .map_err(|error| error.to_string())?;
             let transaction_id = transaction.transaction_id.clone();
             let mut rpc = ExplorerAleoRpc::<$network>::new(
@@ -5792,17 +6445,13 @@ fn schedule_server_leave_submission(
         return;
     };
     let network = state.network;
-    let program = state.settlement_program.clone();
     let events = state.events.clone();
     tokio::spawn(async move {
         let leave_for_execution = leave.clone();
-        let table_id_for_execution = table_id.clone();
         let result = tokio::task::spawn_blocking(move || {
             execute_leave_with_executor(
                 network,
                 execution,
-                &program,
-                &table_id_for_execution,
                 &leave_for_execution,
             )
         })
@@ -5863,6 +6512,11 @@ fn table_response(table: &TableRecord) -> Result<TableResponse, ApiError> {
             lobby_slot: table.lobby_slot,
             phase: if state.finished {
                 "terminal"
+            } else if state.current_turn == server_holdem::NO_SEAT
+                && state.pot == 0
+                && state.seats.iter().filter(|seat| seat.stack > 0).count() < 2
+            {
+                "waiting"
             } else {
                 "betting"
             },
@@ -6268,6 +6922,213 @@ fn validate_transaction_id(network: AleoNetwork, transaction_id: &str) -> Result
             "transaction_id must be a canonical Aleo at1 ID",
         ))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicCreditTransferObservation {
+    Pending,
+    Rejected,
+    Accepted { block_height: u32 },
+}
+
+fn random_buy_in_intent_id() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Observe a wallet-created `credits.aleo/transfer_public` without treating a
+/// broadcast ID as payment. The transaction must be final, canonical, paid by
+/// the authenticated wallet with a public fee, and contain the exact custody
+/// transfer requested by the buy-in intent.
+async fn observe_public_credit_transfer(
+    state: &AppState,
+    transaction_id: &str,
+    sender: &str,
+    recipient: &str,
+    microcredits: u64,
+) -> Result<PublicCreditTransferObservation, ApiError> {
+    let endpoint = state.rpc_url.clone();
+    let network = match state.network {
+        AleoNetwork::Testnet => "testnet",
+        AleoNetwork::Mainnet => "mainnet",
+        AleoNetwork::Mock => {
+            return Err(ApiError::conflict(
+                "mock wallets do not support public-credit buy-ins",
+            ));
+        }
+    };
+    let transaction_id = transaction_id.to_owned();
+    let sender = sender.to_owned();
+    let recipient = recipient.to_owned();
+    let confirmations = state.minimum_confirmations;
+    tokio::task::spawn_blocking(move || {
+        observe_public_credit_transfer_blocking(
+            &endpoint,
+            network,
+            confirmations,
+            &transaction_id,
+            &sender,
+            &recipient,
+            microcredits,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::unavailable(format!("buy-in observer task failed: {error}")))?
+    .map_err(ApiError::unavailable)
+}
+
+fn observe_public_credit_transfer_blocking(
+    endpoint: &str,
+    network: &str,
+    minimum_confirmations: u32,
+    transaction_id: &str,
+    sender: &str,
+    recipient: &str,
+    microcredits: u64,
+) -> Result<PublicCreditTransferObservation, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let base = format!("{}/{network}", endpoint.trim_end_matches('/'));
+    let get = |path: &str| -> Result<Option<serde_json::Value>, String> {
+        let response = client
+            .get(format!("{base}/{}", path.trim_start_matches('/')))
+            .send()
+            .map_err(|error| error.to_string())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let status = response.status();
+        let body = response.text().map_err(|error| error.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Aleo GET {path} failed ({status}): {body}"));
+        }
+        serde_json::from_str(&body)
+            .or_else(|_| Ok(serde_json::Value::String(body.trim().to_owned())))
+            .map(Some)
+            .map_err(|error: serde_json::Error| error.to_string())
+    };
+    let Some(block_hash_value) = get(&format!("find/blockHash/{transaction_id}"))? else {
+        return Ok(PublicCreditTransferObservation::Pending);
+    };
+    if block_hash_value.is_null() {
+        return Ok(PublicCreditTransferObservation::Pending);
+    }
+    let Some(block_hash) = block_hash_value.as_str().map(str::to_owned) else {
+        return Err("Aleo buy-in block hash response is malformed".into());
+    };
+    if block_hash.is_empty() || block_hash == "null" {
+        return Ok(PublicCreditTransferObservation::Pending);
+    }
+    let Some(block) = get(&format!("block/{block_hash}"))? else {
+        return Ok(PublicCreditTransferObservation::Pending);
+    };
+    let height = block
+        .pointer("/header/metadata/height")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("Aleo buy-in block height is missing")?;
+    let height = u32::try_from(height).map_err(|_| "Aleo buy-in block height overflows u32")?;
+    let latest = get("latest/height")?
+        .and_then(|value| match value {
+            serde_json::Value::Number(number) => number.as_u64(),
+            serde_json::Value::String(text) => text.trim_matches('"').parse().ok(),
+            _ => None,
+        })
+        .ok_or("Aleo latest height is missing")?;
+    let depth = latest
+        .checked_sub(u64::from(height))
+        .and_then(|distance| distance.checked_add(1))
+        .ok_or("Aleo buy-in confirmation depth is invalid")?;
+    if depth < u64::from(minimum_confirmations) {
+        return Ok(PublicCreditTransferObservation::Pending);
+    }
+    let Some(canonical) = get(&format!("block/{height}"))? else {
+        return Ok(PublicCreditTransferObservation::Pending);
+    };
+    if canonical.get("block_hash").and_then(serde_json::Value::as_str) != Some(&block_hash) {
+        return Err("Aleo buy-in transaction block is no longer canonical".into());
+    }
+    let transaction = block
+        .get("transactions")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|transactions| {
+            transactions.iter().find(|confirmed| {
+                confirmed
+                    .pointer("/transaction/id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(transaction_id)
+            })
+        });
+    let Some(confirmed) = transaction else {
+        if block
+            .get("aborted_transaction_ids")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(transaction_id)))
+        {
+            return Ok(PublicCreditTransferObservation::Rejected);
+        }
+        return Err("Aleo buy-in block does not contain the submitted transaction".into());
+    };
+    match confirmed.get("status").and_then(serde_json::Value::as_str) {
+        Some("rejected") => return Ok(PublicCreditTransferObservation::Rejected),
+        Some("accepted") => {}
+        Some(status) => return Err(format!("unknown Aleo buy-in transaction status {status}")),
+        None => return Err("Aleo buy-in transaction status is missing".into()),
+    }
+    let transaction = confirmed
+        .get("transaction")
+        .ok_or("accepted Aleo buy-in transaction is missing its body")?;
+    if public_fee_payer(transaction).as_deref() != Some(sender) {
+        return Err("Aleo buy-in transaction was not paid by the authenticated wallet".into());
+    }
+    let amount_literal = format!("{microcredits}u64");
+    let has_exact_transfer = transaction
+        .pointer("/execution/transitions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|transitions| {
+            transitions.iter().any(|transition| {
+                transition.get("program").and_then(serde_json::Value::as_str)
+                    == Some("credits.aleo")
+                    && transition.get("function").and_then(serde_json::Value::as_str)
+                        == Some("transfer_public")
+                    && transition
+                        .get("inputs")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|inputs| {
+                            inputs.len() == 2
+                                && inputs[0].get("type").and_then(serde_json::Value::as_str)
+                                    == Some("public")
+                                && inputs[0].get("value").and_then(serde_json::Value::as_str)
+                                    == Some(recipient)
+                                && inputs[1].get("type").and_then(serde_json::Value::as_str)
+                                    == Some("public")
+                                && inputs[1].get("value").and_then(serde_json::Value::as_str)
+                                    == Some(amount_literal.as_str())
+                        })
+            })
+        });
+    if !has_exact_transfer {
+        return Err("Aleo buy-in transaction does not contain the required public-credit transfer".into());
+    }
+    Ok(PublicCreditTransferObservation::Accepted { block_height: height })
+}
+
+fn public_fee_payer(transaction: &serde_json::Value) -> Option<String> {
+    let fee = transaction.pointer("/fee/transition")?;
+    if fee.get("program")?.as_str()? != "credits.aleo"
+        || fee.get("function")?.as_str()? != "fee_public"
+    {
+        return None;
+    }
+    fee.get("outputs")?
+        .as_array()?
+        .iter()
+        .filter_map(|output| output.get("value")?.as_str())
+        .flat_map(|value| value.split(|character: char| !character.is_ascii_alphanumeric()))
+        .find(|token| token.starts_with("aleo1") && token.len() > 20)
+        .map(str::to_owned)
 }
 
 async fn observe_table_creation(
@@ -6897,6 +7758,8 @@ mod tests {
                 lobby_slot: None,
                 players: players.clone(),
                 buy_in: server_holdem::DEFAULT_BUY_IN,
+                buy_in_intents: Vec::new(),
+                funding_transactions: Vec::new(),
                 phase: TablePhase::Betting(betting),
                 deck: std::array::from_fn(|index| index as u8),
                 last_job: Some("durable-job".into()),
@@ -6942,6 +7805,8 @@ mod tests {
                     lobby_slot: None,
                     players: players.clone(),
                     buy_in: server_holdem::DEFAULT_BUY_IN,
+                    buy_in_intents: Vec::new(),
+                    funding_transactions: Vec::new(),
                     phase: TablePhase::Betting(betting),
                     deck: std::array::from_fn(|index| index as u8),
                     last_job: Some(format!("job-{nonce}")),
@@ -7015,6 +7880,8 @@ mod tests {
             lobby_slot: None,
             players,
             buy_in: server_holdem::DEFAULT_BUY_IN,
+            buy_in_intents: Vec::new(),
+            funding_transactions: Vec::new(),
             phase: TablePhase::Betting(state),
             deck: std::array::from_fn(|index| index as u8),
             last_job: None,
@@ -7088,6 +7955,8 @@ mod tests {
             lobby_slot: None,
             players,
             buy_in: server_holdem::DEFAULT_BUY_IN,
+            buy_in_intents: Vec::new(),
+            funding_transactions: Vec::new(),
             phase: TablePhase::Server(flop),
             deck,
             last_job: None,
@@ -7481,6 +8350,8 @@ mod tests {
                 lobby_slot: None,
                 players: players.clone(),
                 buy_in: server_holdem::DEFAULT_BUY_IN,
+                buy_in_intents: Vec::new(),
+                funding_transactions: Vec::new(),
                 phase: TablePhase::Betting(betting),
                 deck: std::array::from_fn(|index| index as u8),
                 last_job: None,
@@ -7542,6 +8413,8 @@ mod tests {
                 lobby_slot: None,
                 players,
                 buy_in: server_holdem::DEFAULT_BUY_IN,
+                buy_in_intents: Vec::new(),
+                funding_transactions: Vec::new(),
                 phase: TablePhase::Server(hold_em),
                 deck: std::array::from_fn(|index| index as u8),
                 last_job: None,
@@ -7576,6 +8449,8 @@ mod tests {
             lobby_slot: Some(1),
             players,
             buy_in: server_holdem::DEFAULT_BUY_IN,
+            buy_in_intents: Vec::new(),
+            funding_transactions: Vec::new(),
             phase: TablePhase::Server(
                 server_holdem::ServerHoldemState::new(
                     std::array::from_fn(|index| index as u8),
@@ -7692,6 +8567,8 @@ mod tests {
             lobby_slot: Some(1),
             players: vec!["mock:alice".into(), "mock:bob".into(), "mock:carol".into()],
             buy_in: server_holdem::DEFAULT_BUY_IN,
+            buy_in_intents: Vec::new(),
+            funding_transactions: Vec::new(),
             phase: TablePhase::Server(state),
             deck: std::array::from_fn(|index| index as u8),
             last_job: None,

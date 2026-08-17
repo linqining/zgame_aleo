@@ -46,9 +46,16 @@ genesis/buy-in remains the chain boundary: `POST /api/aleo/tables` accepts a
 uniform `buy_in` (default `100`, minimum one big blind), records the same
 three-seat chip pool in the Aleo genesis call, and initializes the server
 stacks from that amount. The final settlement receipt commits the table, hand,
-payouts, and buy-in. This is a protocol commitment, not an Aleo credit-custody
-transfer; production custody still requires a separately deployed funding
-program and canonical confirmation observer before a player is marked funded.
+payouts, and buy-in. For the public-credit Testnet product path, a player first
+creates a short-lived wallet-authenticated seat reservation, then their Aleo
+wallet executes `credits.aleo/transfer_public` to the configured server
+operator. The backend waits for canonical finality and verifies the
+transaction's public-fee payer, recipient, and exact microcredit amount before
+it credits a seat; each transaction ID is durable and can fund exactly one
+seat. On cash-out the operator sends the player's remaining stack back through
+`credits.aleo/transfer_public`. This is transparent operator custody, not a
+trustless contract escrow; a private-record custody program remains a separate
+future deployment.
 The original proof pipeline is available explicitly with
 `ZGAME_ALEO_GAMEPLAY_MODE=proof` for protocol/deployment validation.
 Server mode submits one settlement-only receipt for each completed hand through
